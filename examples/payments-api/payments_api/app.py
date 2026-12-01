@@ -3,15 +3,21 @@
 Charges succeed at once, except for a few test customers. Refunds start
 pending and settle after REFUND_SETTLE_DELAY, so they can be cancelled in
 between. Every POST needs an Idempotency-Key.
+
+Storage is in memory by default. With PAYMENTS_BACKEND=postgres, charges and
+refunds live in PostgreSQL (DATABASE_URL) and replay records in Redis
+(REDIS_URL), so several workers can serve the same data.
 """
 
 import os
 import secrets
 import string
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
+import asyncpg
 from fastapi import (
     APIRouter,
     Depends,
@@ -25,8 +31,10 @@ from fastapi import (
 )
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from redis.asyncio import Redis
 
 from . import idempotency
+from .migrate import migrate
 from .models import (
     Charge,
     ChargeCreate,
@@ -37,7 +45,11 @@ from .models import (
     RefundList,
     RefundStatus,
 )
+from .pg_store import PostgresStore
+from .redis_store import RedisIdempotencyStore
 from .store import MemoryIdempotencyStore, MemoryStore, PaymentStore, UnknownCursor
+
+BACKENDS = ("memory", "postgres")
 
 REFUND_SETTLE_DELAY = timedelta(seconds=30)
 IDEMPOTENCY_TTL = timedelta(hours=24)
@@ -329,18 +341,47 @@ async def cancel_refund(
 # ---- app ----------------------------------------------------------------
 
 
+def _lifespan(database_url: str, redis_url: str, clock: Callable[[], datetime]):
+    """Open the Postgres pool and Redis client, migrate, and swap them in."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        pool = await asyncpg.create_pool(database_url, min_size=1, max_size=10)
+        redis = Redis.from_url(redis_url)
+        try:
+            async with pool.acquire() as conn:
+                await migrate(conn)
+            app.state.store = PostgresStore(pool, clock)
+            app.state.idempotency = RedisIdempotencyStore(redis, clock, IDEMPOTENCY_TTL)
+            yield
+        finally:
+            await redis.aclose()
+            await pool.close()
+
+    return lifespan
+
+
 def create_app(
     *,
     api_key: str,
     clock: Callable[[], datetime] = utc_now,
+    database_url: str | None = None,
+    redis_url: str | None = None,
 ) -> FastAPI:
+    """Build the app. With database_url and redis_url it stores charges and
+    refunds in Postgres and replay records in Redis, opened when the app
+    starts (so run it under a server or `with TestClient(app)`); without
+    them, everything stays in memory."""
     if not api_key:
         raise ValueError("api_key must not be empty")
+    if (database_url is None) != (redis_url is None):
+        raise ValueError("database_url and redis_url go together")
     app = FastAPI(
         title="Mock Payments API",
         version="0.1.0",
         summary="Charges and refunds in minor units, for writgate's demo.",
         dependencies=[Depends(require_api_key)],
+        lifespan=_lifespan(database_url, redis_url, clock) if database_url and redis_url else None,
     )
     app.state.api_key = api_key
     app.state.clock = clock
@@ -361,4 +402,13 @@ def app_from_env() -> FastAPI:
     key = os.environ.get("PAYMENTS_API_KEY")
     if not key:
         raise RuntimeError("Set PAYMENTS_API_KEY to the API key clients must send.")
-    return create_app(api_key=key)
+    backend = os.environ.get("PAYMENTS_BACKEND", "memory")
+    if backend not in BACKENDS:
+        raise RuntimeError(f"PAYMENTS_BACKEND must be one of {', '.join(BACKENDS)}, not {backend}.")
+    if backend == "memory":
+        return create_app(api_key=key)
+    database_url = os.environ.get("DATABASE_URL")
+    redis_url = os.environ.get("REDIS_URL")
+    if not database_url or not redis_url:
+        raise RuntimeError("PAYMENTS_BACKEND=postgres needs DATABASE_URL and REDIS_URL.")
+    return create_app(api_key=key, database_url=database_url, redis_url=redis_url)
