@@ -49,7 +49,36 @@ curl -s localhost:8000/charges \
 
 ## Storage
 
-Week 1 keeps everything in memory, so a restart clears it. The routes only talk to two small interfaces in `payments_api/store.py`. Week 2 moves charges and refunds to PostgreSQL and replay records to Redis, with Docker Compose for local runs.
+The routes only talk to two small interfaces in `payments_api/store.py`. `PAYMENTS_BACKEND` picks what sits behind them:
+
+- `memory` (the default) keeps everything in one process, so a restart clears it.
+- `postgres` keeps charges and refunds in PostgreSQL (`DATABASE_URL`) and replay records in Redis (`REDIS_URL`), so several workers share the same data. The app applies the SQL migrations in `payments_api/migrations/` when it starts; `uv run python -m payments_api.migrate` does it by hand.
+
+One command starts the API (two workers), PostgreSQL and Redis:
+
+```sh
+docker compose up -d --build --wait
+```
+
+The API is then on http://localhost:8000 with the key `sk_test_local` (set `PAYMENTS_API_KEY` to change it). Data survives a restart; `docker compose down -v` stops everything and deletes it.
+
+To run the API from source against the same PostgreSQL and Redis instead:
+
+```sh
+docker compose up -d --wait postgres redis
+PAYMENTS_BACKEND=postgres \
+  DATABASE_URL=postgresql://payments:payments@localhost:5432/payments \
+  REDIS_URL=redis://localhost:6379/0 \
+  PAYMENTS_API_KEY=sk_test_local \
+  uv run uvicorn --factory payments_api.app:app_from_env --workers 2
+```
+
+What holds with several workers:
+
+- **Refunds never exceed the charge.** The route checks the amount left, then the store checks it again inside a transaction that locks the charge row (`SELECT … FOR UPDATE`), so refunds on one charge take turns.
+- **One Idempotency-Key acts once.** A Redis lock per key (10-second lease) makes concurrent retries wait and replay the first response.
+- **A crash between the database write and the replay record** can't refund twice: refunds are unique per charge and key, so that retry gets a 409 instead.
+- **Refunds settle on read**, using the app's clock. A cancel only applies while the refund is still pending.
 
 ## The OpenAPI spec
 
@@ -64,6 +93,9 @@ CI fails if the committed file is out of date.
 ## Checks
 
 ```sh
-uv run pytest
+uv run pytest                     # memory only; Postgres + Redis tests are skipped
+docker compose up -d --wait postgres redis
+TEST_DATABASE_URL=postgresql://payments:payments@localhost:5432/payments_test \
+  TEST_REDIS_URL=redis://localhost:6379/1 uv run pytest   # both backends (wipes them)
 uv run ruff check . && uv run ruff format --check .
 ```

@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -25,10 +26,10 @@ def clock() -> FakeClock:
 
 
 @pytest.fixture
-def client(clock: FakeClock) -> TestClient:
-    c = TestClient(create_app(api_key=API_KEY, clock=clock))
-    c.headers["Authorization"] = f"Bearer {API_KEY}"
-    return c
+def client(clock: FakeClock, backend: dict[str, str]) -> Iterator[TestClient]:
+    with TestClient(create_app(api_key=API_KEY, clock=clock, **backend)) as c:
+        c.headers["Authorization"] = f"Bearer {API_KEY}"
+        yield c
 
 
 _keys = iter(range(1_000_000))

@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Mock payments API (charges and refunds), the demo target for writgate"
 requires-python = ">=3.13"
 dependencies = [
+    "asyncpg>=0.30",
     "fastapi>=0.120",
+    "redis>=6.0",
     "uvicorn[standard]>=0.54.0",
 ]
 

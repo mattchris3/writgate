@@ -1,0 +1,55 @@
+# The payments API with its PostgreSQL and Redis.
+#
+#   docker compose up -d --build --wait
+#
+# The API is then on http://localhost:8000 (docs at /docs), with the key
+# sk_test_local unless PAYMENTS_API_KEY is set. `docker compose down -v`
+# stops it and deletes the data.
+#
+# Tests use the payments_test database and Redis db 1, and wipe both. They
+# only need `docker compose up -d --wait postgres redis`.
+services:
+  api:
+    build: .
+    environment:
+      PAYMENTS_BACKEND: postgres
+      DATABASE_URL: postgresql://payments:payments@postgres:5432/payments
+      REDIS_URL: redis://redis:6379/0
+      PAYMENTS_API_KEY: ${PAYMENTS_API_KEY:-sk_test_local}
+    ports: ["8000:8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # /openapi.json needs no API key.
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen("http://localhost:8000/openapi.json")
+      interval: 2s
+      retries: 15
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: payments
+      POSTGRES_PASSWORD: payments
+      POSTGRES_DB: payments
+    ports: ["5432:5432"]
+    volumes:
+      - ./compose/create-test-db.sql:/docker-entrypoint-initdb.d/create-test-db.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "payments"]
+      interval: 2s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 15
