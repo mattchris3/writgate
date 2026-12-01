@@ -1,21 +1,48 @@
 """Storage for charges, refunds and idempotency records.
 
-Week 1 keeps everything in memory behind small async interfaces. Week 2
-swaps in PostgreSQL for charges and refunds and Redis for idempotency
-records, without touching the routes.
+The routes only see the two Protocols here. MemoryStore and
+MemoryIdempotencyStore keep everything in one process; PostgresStore
+(pg_store.py) and RedisIdempotencyStore (redis_store.py) let several
+workers share state.
 """
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
+
+from fastapi import HTTPException
 
 from .models import Charge, ChargeStatus, Refund, RefundStatus
 
 
 class UnknownCursor(Exception):
     """starting_after named an object that isn't in the list."""
+
+
+class RefundConflict(HTTPException):
+    """A refund the store refused under its own lock: the route's check passed
+    on a stale read, because another refund on the same charge got in first.
+
+    It is a 409 HTTPException so idempotency.run_once records and replays it
+    exactly like the route's own 409s.
+    """
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(status_code=409, detail=detail)
+
+
+def refund_conflict(charge_id: str, amount: int, remaining: int) -> RefundConflict | None:
+    """The route's over-refund rule, for stores to re-check under a lock."""
+    if remaining <= 0:
+        return RefundConflict(f"Charge {charge_id} is fully refunded.")
+    if amount > remaining:
+        return RefundConflict(
+            f"Refund of {amount} is more than the {remaining} left to refund on charge {charge_id}."
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -146,13 +173,16 @@ class IdempotencyRecord:
 class IdempotencyStore(Protocol):
     ttl: timedelta
 
-    def lock(self, key: str) -> asyncio.Lock: ...
+    def lock(self, key: str) -> AbstractAsyncContextManager[object]:
+        """Held while a key's request runs, so a concurrent retry waits and replays."""
+        ...
+
     async def get(self, key: str) -> IdempotencyRecord | None: ...
     async def put(self, key: str, record: IdempotencyRecord) -> None: ...
 
 
 class MemoryIdempotencyStore:
-    """Keeps replayable responses for `ttl`. Redis takes over in week 2."""
+    """Keeps replayable responses for `ttl`, in this process only."""
 
     def __init__(self, clock: Callable[[], datetime], ttl: timedelta) -> None:
         self._clock = clock
