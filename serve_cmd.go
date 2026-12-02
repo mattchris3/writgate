@@ -41,6 +41,9 @@ func runServe(args []string, stderr io.Writer) int {
 	transport := fs.String("transport", "stdio", "MCP transport: stdio")
 	policyFile := fs.String("policy", "", "policy file with allow and deny lists (default: only readonly tools)")
 	auditPath := fs.String("audit-log", defaultAuditLog, `audit log file, or "-" for stdout`)
+	cpPath := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
+	cpEvery := fs.Int("checkpoint-every", 100, "write a checkpoint after this many audit records")
+	cpInterval := fs.Duration("checkpoint-interval", 60*time.Second, "write a checkpoint this long after a record that has none")
 	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each upstream request")
 	verbose := fs.Bool("v", false, "log each tool decision to stderr")
@@ -71,7 +74,21 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, `writgate: --audit-log - (stdout) can't be used with the stdio transport; give a file`)
 		return 2
 	}
-	srv, log, err := buildServer(*spec, *up, *policyFile, *auditPath, *remote, *timeout, logger)
+	if *cpPath == "" {
+		*cpPath = checkpointsPath(*auditPath)
+	}
+	if *cpEvery < 1 || *cpInterval <= 0 {
+		fmt.Fprintln(stderr, "writgate: --checkpoint-every and --checkpoint-interval must be positive")
+		return 2
+	}
+	opts := audit.Options{
+		Every:    *cpEvery,
+		Interval: *cpInterval,
+		// Also on stderr, where a log collector can keep them out of
+		// reach of whoever can write the files.
+		OnCheckpoint: func(line []byte) { fmt.Fprintf(stderr, "writgate: checkpoint %s\n", line) },
+	}
+	srv, log, err := buildServer(*spec, *up, *policyFile, *auditPath, *cpPath, opts, *remote, *timeout, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
@@ -91,7 +108,7 @@ func runServe(args []string, stderr io.Writer) int {
 	return 0
 }
 
-func buildServer(spec, up, policyFile, auditPath string, remoteRefs bool, timeout time.Duration, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
+func buildServer(spec, up, policyFile, auditPath, cpPath string, opts audit.Options, remoteRefs bool, timeout time.Duration, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
 	// The policy is read first: a mistake in it should stop the server
 	// before anything else happens.
 	pol := policy.Default()
@@ -130,12 +147,18 @@ func buildServer(spec, up, policyFile, auditPath string, remoteRefs bool, timeou
 	if err != nil {
 		return nil, nil, err
 	}
-	log, err := audit.New(sink)
+	cps, err := audit.OpenFile(cpPath)
 	if err != nil {
 		_ = sink.Close()
+		return nil, nil, err
+	}
+	opts.Checkpoints = cps
+	log, err := audit.New(sink, opts)
+	if err != nil {
+		_, _ = sink.Close(), cps.Close()
 		return nil, nil, fmt.Errorf("%s: %w", auditPath, err)
 	}
-	logger.Info("audit log open", "path", auditPath)
+	logger.Info("audit log open", "path", auditPath, "checkpoints", cpPath)
 	srv, err := server.New(server.Config{
 		Name:    "writgate",
 		Version: resolveVersion(),

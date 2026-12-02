@@ -18,7 +18,7 @@ func openLog(t *testing.T, path string) *Log {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := New(sink)
+	l, err := New(sink, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,13 +169,9 @@ func TestAFileThatIsNotAnAuditLogIsRefused(t *testing.T) {
 	if err := os.WriteFile(path, []byte("shopping list\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sink, err := OpenFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sink.Close() }()
-	if _, err := New(sink); err == nil {
-		t.Error("New accepted a file that isn't an audit log")
+	if sink, err := OpenFile(path); err == nil {
+		_ = sink.Close()
+		t.Error("OpenFile accepted a file that isn't an audit log")
 	}
 	if data, _ := os.ReadFile(path); string(data) != "shopping list\n" {
 		t.Errorf("the file was changed: %q", data)
@@ -231,7 +227,7 @@ func (*failingSink) Close() error { return nil }
 
 func TestAFailedWriteStopsTheLog(t *testing.T) {
 	sink := &failingSink{}
-	l, _ := New(sink)
+	l, _ := New(sink, Options{})
 	if _, err := l.Append(&Record{Type: TypeDenied}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +243,7 @@ func TestAFailedWriteStopsTheLog(t *testing.T) {
 
 func TestWriterSinkStartsANewChain(t *testing.T) {
 	var buf bytes.Buffer
-	l, err := New(WriterSink{W: &buf})
+	l, err := New(WriterSink{W: &buf}, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
