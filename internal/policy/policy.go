@@ -5,6 +5,8 @@ package policy
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +35,9 @@ const (
 type Policy struct {
 	Allow []string
 	Deny  []string
+	// Digest identifies the policy in the audit log: "sha256:<hex>" of the
+	// file it was parsed from, or "default" for the built-in policy.
+	Digest string
 }
 
 // Decision is the result of checking one tool. Rule is written to the audit
@@ -48,7 +53,7 @@ type Decision struct {
 // Default is the policy used when no --policy file is given: only readonly
 // tools are allowed.
 func Default() *Policy {
-	return &Policy{Allow: []string{GroupReadOnly}}
+	return &Policy{Allow: []string{GroupReadOnly}, Digest: "default"}
 }
 
 // Load reads and parses a policy file.
@@ -98,7 +103,8 @@ func Parse(data []byte) (*Policy, error) {
 	if f.Allow == nil {
 		return nil, errors.New(`no "allow" list: nothing is allowed unless a rule allows it`)
 	}
-	p := &Policy{Allow: *f.Allow, Deny: f.Deny}
+	sum := sha256.Sum256(data)
+	p := &Policy{Allow: *f.Allow, Deny: f.Deny, Digest: "sha256:" + hex.EncodeToString(sum[:])}
 	if err := checkRules("allow", p.Allow); err != nil {
 		return nil, err
 	}

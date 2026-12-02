@@ -194,3 +194,15 @@ func TestLoad(t *testing.T) {
 		t.Errorf("Load() error = %v, want it to name the file", err)
 	}
 }
+
+func TestDigestIdentifiesThePolicyFile(t *testing.T) {
+	a, _ := Parse([]byte("allow: [readonly]\n"))
+	b, _ := Parse([]byte("allow: [readonly]\n"))
+	c, _ := Parse([]byte("allow: [readonly, create_refund]\n"))
+	if a.Digest != b.Digest || a.Digest == c.Digest || !strings.HasPrefix(a.Digest, "sha256:") || len(a.Digest) != 71 {
+		t.Errorf("digests: %q %q %q", a.Digest, b.Digest, c.Digest)
+	}
+	if Default().Digest != "default" {
+		t.Errorf("Default().Digest = %q", Default().Digest)
+	}
+}

@@ -27,6 +27,9 @@ func TestRun(t *testing.T) {
 		{name: "serve with a missing policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "nope.yaml"}, wantCode: 1, wantStderr: "read policy"},
 		{name: "serve with a bad policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "internal/policy/testdata/typo.yaml"}, wantCode: 1, wantStderr: `unknown key "alow"`},
 		{name: "serve with a missing spec", args: []string{"serve", "--spec", "nope.json", "--upstream", "http://localhost:1"}, wantCode: 1, wantStderr: "read spec"},
+		{name: "serve with the audit log on stdout", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "-"}, wantCode: 2, wantStderr: "can't be used with the stdio transport"},
+		{name: "serve with an audit log that can't be opened", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "no-such-dir/audit.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
+		{name: "serve with a file that isn't an audit log", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "LICENSE"}, wantCode: 1, wantStderr: "not a writgate audit record"},
 		{name: "unknown command", args: []string{"nope"}, wantCode: 2, wantStderr: `unknown command "nope"`},
 	}
 	for _, tt := range tests {

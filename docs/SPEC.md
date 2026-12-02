@@ -47,13 +47,21 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
 
 ## 6. Audit log (06)
 
-- **Format and destination:** JSON Lines through a **sink interface**. v0.1 ships a file sink (`--audit-log path`) and a stdout sink. On Cloud Run, stdout goes to Cloud Logging. A Postgres sink (`--audit-postgres`) comes in week 3.
-- **Record fields:** time, call ID, type (`intent` / `outcome` / `denied` / `recovered`), caller (verified identity over HTTP, `local` over stdio), tool, arguments, policy decision and matched rule, upstream method and URL, Idempotency-Key, HTTP status, duration, and the response body (capped at 16 KB).
-- **Redaction:** the API key and auth headers are never written. Values of fields marked `format: password` or `x-writgate-sensitive` become `"***"` everywhere: in arguments, the URL and the response body. A test proves a marked value never appears anywhere in a record.
-- **Two records per allowed call:** an intent record before the upstream request, and an outcome record after, linked by call ID. A denied call gets one record.
+- **Format and destination:** JSON Lines through a **sink interface**. v0.1 ships a file sink (`--audit-log path`) and a stdout sink (`--audit-log -`, not available over stdio, where stdout carries MCP). On Cloud Run, stdout goes to Cloud Logging. A Postgres sink (`--audit-postgres`) comes in week 3.
+- **Record fields:** every record has `v` (format version, 1), `seq`, `time` (UTC, milliseconds), `type` (`intent` / `outcome` / `denied` / `recovered`), `call_id` (UUIDv7), `tool`, and last `prev`, the SHA-256 of the previous line's exact bytes.
+  - `intent` and `denied` add `client` (the MCP client's name and version; a label, not a verified identity), `arguments`, `rule` (the policy rule that decided) and `policy` (digest of the policy file).
+  - `intent` adds `request`: `method`, `url`, `idempotency_key`.
+  - `outcome` adds `intent_seq`, `result`, `duration_ms`, and `response`: `status`, `bytes`, `truncated`, and the body as `body` (JSON, up to 16 KB) or `body_text` (anything else, cut to 16 KB).
+  - `result` is `completed` (a response came back, whatever its status), `not_sent` (the request never left, e.g. invalid arguments) or `unknown` (sent, no response). `error` says why for the last two.
+  - Readers ignore fields they don't know, so adding a field doesn't change `v`.
+- **Redaction:** the API key and auth headers are never written. Values of fields marked `format: password` or `x-writgate-sensitive: true` become `"[redacted]"` everywhere: in arguments, the URL and the response body. A value masked that way is also removed wherever else it appears (if it is 8 characters or longer), and the record lists what was replaced in `redacted`. Redaction happens before the body is cut. A test proves a marked value never appears anywhere in a record.
+- **Two records per allowed call:** an intent record before the upstream request, and an outcome record after, linked by call ID. A denied call gets one record, and so does a call to a tool that doesn't exist.
 - **Fail closed:**
-  - If the intent record can't be written, the call is refused.
-  - If the outcome record can't be written, writgate retries, then returns an error to the agent and raises an operator-visible error. The orphaned intent means "result unknown".
+  - There is no way to serve without an audit log. The default file is `writgate.audit.jsonl`.
+  - The intent is flushed to disk before the request is sent. If it can't be written, the call is refused.
+  - If the outcome can't be written, the agent still gets the real result (an error would invite a retry of a call that already happened), an operator-visible error is raised, and the orphaned intent means "result unknown".
+  - After any failed write the log is stopped and every later call is refused until writgate is restarted.
+  - On startup a final line cut off by a crash is removed.
 - **Recovery:**
   - On startup and with `writgate audit recover`, writgate finds orphaned intents.
   - It looks each one up upstream by Idempotency-Key (read-only) and writes a `recovered` outcome.

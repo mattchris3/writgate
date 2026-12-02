@@ -67,6 +67,21 @@ claude mcp add payments \
 
 The upstream API key is read only from `WRITGATE_UPSTREAM_API_KEY`. It is never a flag and never comes from the agent. Logs go to stderr, because stdout is the MCP channel. Add `-v` to log each tool's policy decision.
 
+### Audit log
+
+Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `--audit-log` to put it elsewhere.
+
+```json
+{"v":1,"seq":1,"time":"2026-12-02T18:09:37.623Z","type":"intent","call_id":"01a237f2-…","client":"claude-code/2.1.0","tool":"create_refund","arguments":{"Idempotency-Key":"refund-1","amount":500,"charge_id":"ch_1"},"rule":"allow create_refund","policy":"sha256:b545…","request":{"method":"POST","url":"http://localhost:8000/charges/ch_1/refunds","idempotency_key":"refund-1"},"prev":""}
+{"v":1,"seq":2,"time":"2026-12-02T18:09:37.671Z","type":"outcome","call_id":"01a237f2-…","intent_seq":1,"tool":"create_refund","result":"completed","duration_ms":45,"response":{"status":201,"bytes":260,"truncated":false,"body":{"id":"re_1","amount":500,"status":"pending"}},"prev":"sha256:083f…"}
+{"v":1,"seq":3,"time":"2026-12-02T18:09:38.626Z","type":"denied","call_id":"01a237f2-…","client":"claude-code/2.1.0","tool":"cancel_refund","arguments":{"refund_id":"re_1"},"rule":"default deny","policy":"sha256:b545…","prev":"sha256:4a3a…"}
+```
+
+- **Intent, then outcome.** The intent is on disk before the request is sent. If it can't be written, the call is refused. An intent with no outcome means the result is unknown.
+- **`result`** is `completed` (a response came back; see `response.status`), `not_sent` or `unknown`.
+- **`prev`** is the SHA-256 of the line before, which chains the records together.
+- **Secrets are masked.** Mark a field `format: password` or `x-writgate-sensitive: true` in the spec and its value is written as `"[redacted]"` in arguments, URLs and responses. The upstream API key is never written.
+
 ### Policy
 
 ```yaml
