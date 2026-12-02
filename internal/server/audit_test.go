@@ -79,7 +79,7 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	if o.sink != nil {
 		sink = o.sink(file)
 	}
-	log, err := audit.New(sink)
+	log, err := audit.New(sink, audit.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}

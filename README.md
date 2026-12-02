@@ -82,6 +82,33 @@ Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `
 - **`prev`** is the SHA-256 of the line before, which chains the records together.
 - **Secrets are masked.** Mark a field `format: password` or `x-writgate-sensitive: true` in the spec and its value is written as `"[redacted]"` in arguments, URLs and responses. The upstream API key is never written.
 
+### Verify the log
+
+```sh
+$ writgate audit verify
+writgate.audit.jsonl: 5 records
+chain:       ok, every record follows the one before it
+checkpoints: ok, 3 read from writgate.audit.checkpoints.jsonl, the newest matching one covers record 5
+
+OK
+```
+
+Change one character in the log and it says where:
+
+```sh
+$ writgate audit verify
+writgate.audit.jsonl: 5 records
+chain:       BROKEN
+...
+TAMPERED OR DAMAGED, 1 problem(s):
+  records 4-5: record 5 does not carry the hash of the line before it: record 4 was changed, or records were swapped here
+```
+
+- The **chain** catches a record that was edited, removed, added or moved.
+- **Checkpoints** ("record 5 had this hash at this time") are written to a second file and to stderr every 100 records, after 60 seconds, and at shutdown. They catch a log rewritten with all its hashes recomputed, or cut short. Send the stderr copy somewhere the machine running writgate can't rewrite.
+- It also lists calls whose **result is unknown**: an intent with no outcome.
+- The exit code is 1 when the log isn't intact, so it can run in a scheduled job.
+
 ### Policy
 
 ```yaml
