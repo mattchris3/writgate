@@ -24,6 +24,8 @@ func TestRun(t *testing.T) {
 		{name: "tools with a missing spec", args: []string{"tools", "nope.yaml"}, wantCode: 1, wantStderr: "read spec"},
 		{name: "serve without flags", args: []string{"serve"}, wantCode: 2, wantStderr: "Usage: WRITGATE_UPSTREAM_API_KEY"},
 		{name: "serve http not yet", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--transport", "http"}, wantCode: 2, wantStderr: "not available yet"},
+		{name: "serve with a missing policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "nope.yaml"}, wantCode: 1, wantStderr: "read policy"},
+		{name: "serve with a bad policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "internal/policy/testdata/typo.yaml"}, wantCode: 1, wantStderr: `unknown key "alow"`},
 		{name: "serve with a missing spec", args: []string{"serve", "--spec", "nope.json", "--upstream", "http://localhost:1"}, wantCode: 1, wantStderr: "read spec"},
 		{name: "unknown command", args: []string{"nope"}, wantCode: 2, wantStderr: `unknown command "nope"`},
 	}

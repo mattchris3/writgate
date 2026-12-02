@@ -15,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mattchris3/writgate/internal/openapi"
+	"github.com/mattchris3/writgate/internal/policy"
 	"github.com/mattchris3/writgate/internal/server"
 	"github.com/mattchris3/writgate/internal/tools"
 	"github.com/mattchris3/writgate/internal/upstream"
@@ -33,7 +34,7 @@ func runServe(args []string, stderr io.Writer) int {
 	spec := fs.String("spec", "", "OpenAPI 3.0/3.1 spec file (required)")
 	up := fs.String("upstream", "", "base URL of the API, e.g. https://api.example.com (required)")
 	transport := fs.String("transport", "stdio", "MCP transport: stdio")
-	policyFile := fs.String("policy", "", "policy file (coming soon; until then only readonly tools are served)")
+	policyFile := fs.String("policy", "", "policy file with allow and deny lists (default: only readonly tools)")
 	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each upstream request")
 	verbose := fs.Bool("v", false, "log each tool decision to stderr")
@@ -52,10 +53,6 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "writgate: transport %q is not available yet; use stdio\n", *transport)
 		return 2
 	}
-	if *policyFile != "" {
-		fmt.Fprintln(stderr, "writgate: --policy is not available yet; without it only readonly tools are served")
-		return 2
-	}
 
 	level := slog.LevelWarn
 	if *verbose {
@@ -63,7 +60,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
 
-	srv, err := buildServer(*spec, *up, *remote, *timeout, logger)
+	srv, err := buildServer(*spec, *up, *policyFile, *remote, *timeout, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
@@ -78,7 +75,16 @@ func runServe(args []string, stderr io.Writer) int {
 	return 0
 }
 
-func buildServer(spec, up string, remoteRefs bool, timeout time.Duration, logger *slog.Logger) (*mcp.Server, error) {
+func buildServer(spec, up, policyFile string, remoteRefs bool, timeout time.Duration, logger *slog.Logger) (*mcp.Server, error) {
+	// The policy is read first: a mistake in it should stop the server
+	// before anything else happens.
+	pol := policy.Default()
+	if policyFile != "" {
+		var err error
+		if pol, err = policy.Load(policyFile); err != nil {
+			return nil, err
+		}
+	}
 	key := os.Getenv(apiKeyEnv)
 	if key == "" {
 		logger.Warn("no upstream API key set; requests are sent without Authorization", "env", apiKeyEnv)
@@ -107,7 +113,7 @@ func buildServer(spec, up string, remoteRefs bool, timeout time.Duration, logger
 		Version: resolveVersion(),
 		Tools:   ts,
 		Client:  client,
-		Decide:  server.ReadOnlyOnly, // replaced by the policy engine
+		Policy:  pol,
 		Logger:  logger,
 	})
 }
