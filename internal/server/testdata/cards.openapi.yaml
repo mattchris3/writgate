@@ -1,0 +1,53 @@
+# A made-up API with sensitive fields, for the audit redaction tests.
+openapi: 3.1.0
+info: {title: Cards, version: "1"}
+paths:
+  /cards:
+    get:
+      operationId: list_cards
+      summary: List cards
+      responses:
+        "200": {description: OK}
+  /cards/{card_token}/verify:
+    post:
+      operationId: verify_card
+      summary: Verify a card
+      parameters:
+        - name: card_token
+          in: path
+          required: true
+          x-writgate-sensitive: true
+          schema: {type: string}
+        - name: pin
+          in: query
+          schema: {type: string, format: password}
+        - name: note
+          in: query
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [card_number]
+              properties:
+                card_number: {type: string, format: password}
+                holder: {type: string}
+                amount: {type: integer}
+                billing:
+                  type: object
+                  properties:
+                    postcode: {type: string}
+                    cvv: {type: string, x-writgate-sensitive: true}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: {type: string}
+                  session_token: {type: string, x-writgate-sensitive: true}
+                  message: {type: string}

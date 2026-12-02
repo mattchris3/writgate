@@ -14,6 +14,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/mattchris3/writgate/internal/audit"
 	"github.com/mattchris3/writgate/internal/openapi"
 	"github.com/mattchris3/writgate/internal/policy"
 	"github.com/mattchris3/writgate/internal/server"
@@ -25,6 +26,10 @@ import (
 // environment, so it never appears in argv, shell history or a config file.
 const apiKeyEnv = "WRITGATE_UPSTREAM_API_KEY"
 
+// defaultAuditLog is where the audit log goes when --audit-log isn't given.
+// There is no way to serve without one.
+const defaultAuditLog = "writgate.audit.jsonl"
+
 // runServe implements `writgate serve`: serve an OpenAPI spec's operations
 // as MCP tools over stdio. stdout is the MCP channel, so every log line
 // goes to stderr.
@@ -35,6 +40,7 @@ func runServe(args []string, stderr io.Writer) int {
 	up := fs.String("upstream", "", "base URL of the API, e.g. https://api.example.com (required)")
 	transport := fs.String("transport", "stdio", "MCP transport: stdio")
 	policyFile := fs.String("policy", "", "policy file with allow and deny lists (default: only readonly tools)")
+	auditPath := fs.String("audit-log", defaultAuditLog, `audit log file, or "-" for stdout`)
 	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each upstream request")
 	verbose := fs.Bool("v", false, "log each tool decision to stderr")
@@ -60,11 +66,21 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
 
-	srv, err := buildServer(*spec, *up, *policyFile, *remote, *timeout, logger)
+	if *auditPath == "-" {
+		// Over stdio, stdout carries the MCP messages.
+		fmt.Fprintln(stderr, `writgate: --audit-log - (stdout) can't be used with the stdio transport; give a file`)
+		return 2
+	}
+	srv, log, err := buildServer(*spec, *up, *policyFile, *auditPath, *remote, *timeout, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
 	}
+	defer func() {
+		if err := log.Close(); err != nil {
+			fmt.Fprintf(stderr, "writgate: close audit log: %v\n", err)
+		}
+	}()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -75,14 +91,14 @@ func runServe(args []string, stderr io.Writer) int {
 	return 0
 }
 
-func buildServer(spec, up, policyFile string, remoteRefs bool, timeout time.Duration, logger *slog.Logger) (*mcp.Server, error) {
+func buildServer(spec, up, policyFile, auditPath string, remoteRefs bool, timeout time.Duration, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
 	// The policy is read first: a mistake in it should stop the server
 	// before anything else happens.
 	pol := policy.Default()
 	if policyFile != "" {
 		var err error
 		if pol, err = policy.Load(policyFile); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	key := os.Getenv(apiKeyEnv)
@@ -91,11 +107,11 @@ func buildServer(spec, up, policyFile string, remoteRefs bool, timeout time.Dura
 	}
 	doc, err := openapi.LoadFile(spec, openapi.Options{AllowRemoteRefs: remoteRefs, Logger: logger})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ts, warnings, err := tools.Build(doc)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, w := range warnings {
 		logger.Warn(w)
@@ -106,14 +122,33 @@ func buildServer(spec, up, policyFile string, remoteRefs bool, timeout time.Dura
 		UserAgent: "writgate/" + resolveVersion(),
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return server.New(server.Config{
+	// The audit log is opened last, so a mistake in the flags above doesn't
+	// leave an empty log file behind.
+	sink, err := audit.OpenFile(auditPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	log, err := audit.New(sink)
+	if err != nil {
+		_ = sink.Close()
+		return nil, nil, fmt.Errorf("%s: %w", auditPath, err)
+	}
+	logger.Info("audit log open", "path", auditPath)
+	srv, err := server.New(server.Config{
 		Name:    "writgate",
 		Version: resolveVersion(),
 		Tools:   ts,
 		Client:  client,
 		Policy:  pol,
+		Audit:   log,
+		Secrets: []string{key},
 		Logger:  logger,
 	})
+	if err != nil {
+		_ = log.Close()
+		return nil, nil, err
+	}
+	return srv, log, nil
 }

@@ -23,7 +23,7 @@ Commands:
   help           Show this help
 
 Planned for v0.1 (see docs/SPEC.md):
-  serve --policy / --transport http
+  serve --transport http
   audit verify   Check the audit log's hash chain and checkpoints
   audit recover  Resolve calls whose result is unknown
 `
