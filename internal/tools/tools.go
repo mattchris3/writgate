@@ -45,6 +45,10 @@ type Tool struct {
 	// Input is the resolved input schema, used to validate arguments before
 	// any request is sent.
 	Input *jsonschema.Resolved
+	// Sensitive holds the names of fields whose values must never be
+	// written to the audit log: those marked "format: password" or
+	// "x-writgate-sensitive: true" anywhere in the request or response.
+	Sensitive map[string]bool
 }
 
 // Name is the tool's name.
@@ -63,6 +67,7 @@ func (t *Tool) Destructive() bool {
 const (
 	extName        = "x-writgate-name"
 	extDestructive = "x-writgate-destructive"
+	extSensitive   = "x-writgate-sensitive"
 )
 
 var (
@@ -136,7 +141,7 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 	if err != nil {
 		return nil, "", err
 	}
-	t := &Tool{Method: method, Path: path, Args: map[string]Arg{}}
+	t := &Tool{Method: method, Path: path, Args: map[string]Arg{}, Sensitive: map[string]bool{}}
 	props := map[string]any{}
 	var required []string
 
@@ -160,6 +165,11 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 		}
 		if p.Description != "" {
 			s["description"] = p.Description
+		}
+		if p.Extensions != nil {
+			if n, ok := p.Extensions.Get(extSensitive); ok && n.Value == "true" {
+				t.Sensitive[p.Name] = true
+			}
 		}
 		props[p.Name] = s
 		t.Args[p.Name] = Arg{In: Location(p.In), Name: p.Name}
@@ -226,6 +236,9 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 	if err != nil {
 		return nil, "", fmt.Errorf("response schema: %w", err)
 	}
+
+	markSensitive(input, t.Sensitive)
+	markSensitive(output, t.Sensitive)
 
 	t.Def = &mcp.Tool{
 		Name:        name,
@@ -359,6 +372,28 @@ func annotations(op *v3.Operation, method string) *mcp.ToolAnnotations {
 	}
 	a.DestructiveHint = &destructive
 	return a
+}
+
+// markSensitive adds to out the name of every property, at any depth of a
+// schema, that is marked "format: password" or "x-writgate-sensitive: true".
+func markSensitive(schema any, out map[string]bool) {
+	switch s := schema.(type) {
+	case map[string]any:
+		if props, ok := s["properties"].(map[string]any); ok {
+			for name, prop := range props {
+				if pm, ok := prop.(map[string]any); ok && (pm["format"] == "password" || pm[extSensitive] == true) {
+					out[name] = true
+				}
+			}
+		}
+		for _, v := range s {
+			markSensitive(v, out)
+		}
+	case []any:
+		for _, v := range s {
+			markSensitive(v, out)
+		}
+	}
 }
 
 func extension(op *v3.Operation, key string) *yaml.Node {
