@@ -1,0 +1,3 @@
+# The demo policy: a support agent can look things up and refund, nothing else.
+# create_charge and cancel_refund match no allow rule, so they are denied.
+allow: [readonly, create_refund]

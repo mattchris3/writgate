@@ -54,17 +54,32 @@ The last column shows the policy groups each tool falls in. Add `--json` for the
 
 ### Serve it to Claude Code
 
-This also works today, over stdio. Until the policy engine lands, writgate serves only the read-only tools, and every other tool is hidden and denied.
+This also works today, over stdio:
 
 ```sh
 go install github.com/mattchris3/writgate@latest
 
 claude mcp add payments \
   -e WRITGATE_UPSTREAM_API_KEY=sk_test_local \
-  -- writgate serve --spec ./examples/payments-api/openapi.json --upstream http://localhost:8000
+  -- writgate serve --spec ./examples/payments-api/openapi.json --upstream http://localhost:8000 \
+     --policy ./examples/payments-api/writgate.yaml
 ```
 
 The upstream API key is read only from `WRITGATE_UPSTREAM_API_KEY`. It is never a flag and never comes from the agent. Logs go to stderr, because stdout is the MCP channel. Add `-v` to log each tool's policy decision.
+
+### Policy
+
+```yaml
+# writgate.yaml
+allow: [readonly, create_refund]
+deny:  [cancel_*]
+```
+
+- A rule is a tool name, with `*` as a wildcard, or one of the groups `readonly` and `destructive`. Groups come from what the operation does (its HTTP method), not from its name.
+- **Deny by default.** A tool no `allow` rule matches is denied. With no `--policy`, only `readonly` tools are allowed.
+- **Deny wins** over allow, whatever the order.
+- A denied tool is left out of `tools/list`. Calling it anyway returns "Denied by writgate policy: <tool> is not allowed" and sends nothing to the API.
+- A mistake in the file (an unknown key such as `alow:`, a missing `allow` list, a rule with a space) stops writgate at startup.
 
 ## Development
 
