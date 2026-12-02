@@ -68,9 +68,11 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
   - While a call is unresolved, a new attempt at the same action under a different key is refused.
   - The upstream record is the source of truth; the key is the shared reference used to find it.
 - **Tamper evidence:**
-  - **Hash chain:** each record carries the hash of the previous one.
-  - **Head-hash checkpoints:** record number + hash + time, appended to a separate append-only destination (stderr / Cloud Logging with a retention lock; Postgres later). By default one is written every 100 records or 60 s, plus one at shutdown; all configurable.
-  - **Verify:** `writgate audit verify` checks the chain and every checkpoint, names the tampered range, and lists "result unknown" calls.
+  - **Hash chain:** each record's `prev` is the SHA-256 of the previous line's exact bytes.
+  - **Head-hash checkpoints:** `{"v", "time", "seq", "hash"}`, saying record `seq` had this hash at this time. They are appended to a separate file (`--audit-checkpoints`, by default `<log>.checkpoints.jsonl` next to the log) and printed to stderr (Cloud Logging with a retention lock; Postgres later). One is written every 100 records (`--checkpoint-every`), 60 s after a record that has none (`--checkpoint-interval`), and at shutdown. A checkpoint that can't be written stops the log.
+  - The chain catches an edited, removed, added or reordered record. Checkpoints catch what it can't: a log rewritten from some point on with every hash recomputed, or cut short. Records after the newest checkpoint can still be removed from the end unnoticed, and checkpoints kept on the same disk only stop someone who can't rewrite both files; keep the stderr copy somewhere else.
+  - **One writer:** the log file is locked while writgate runs, so a second writgate on the same log refuses to start.
+  - **Verify:** `writgate audit verify [--checkpoints FILE] [LOG]` checks the chain, every checkpoint, and that each outcome answers a real intent. It names the records affected, lists "result unknown" calls, and exits 1 if the log isn't intact. It only reads, so it can run while writgate serves.
 
 ## 7. Demo target: payments API (08)
 

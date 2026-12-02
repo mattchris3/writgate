@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -82,26 +83,72 @@ type Response struct {
 	BodyText  string          `json:"body_text,omitempty"`
 }
 
+// A Checkpoint says what the log's newest record was at one moment: "record
+// Seq had this hash at this time". Kept somewhere the log's writer can't
+// rewrite, it catches what the chain alone can't: a log rewritten from some
+// point on with every hash recomputed, or cut short.
+type Checkpoint struct {
+	V    int    `json:"v"`
+	Time string `json:"time"`
+	Seq  uint64 `json:"seq"`
+	Hash string `json:"hash"` // hashLine of record Seq
+}
+
+// Options configures a Log. The zero value writes no checkpoints.
+type Options struct {
+	// Checkpoints is where checkpoints are appended. A failed write stops
+	// the Log, like a failed record write.
+	Checkpoints Sink
+	// OnCheckpoint is also given each checkpoint line, e.g. to print it to
+	// stderr for a log collector.
+	OnCheckpoint func(line []byte)
+	// Every writes a checkpoint after this many records. Zero means 100.
+	Every int
+	// Interval writes a checkpoint this long after a record that hasn't
+	// had one yet. Zero means 60 seconds; negative turns the timer off.
+	Interval time.Duration
+}
+
 // Log appends records to a sink in order, numbering and chaining them.
 // It is safe for concurrent use.
 type Log struct {
 	mu   sync.Mutex
 	sink Sink
+	opts Options
 	now  func() time.Time
 	seq  uint64
-	prev string
+	prev string // hash of record seq
 	err  error
+
+	checkpointed uint64      // seq of the newest checkpoint
+	timer        *time.Timer // pending interval checkpoint, or nil
+	closed       bool
 }
 
 // New returns a Log that continues from the sink's last record, if any.
-func New(sink Sink) (*Log, error) {
-	l := &Log{sink: sink, now: time.Now}
+func New(sink Sink, opts Options) (*Log, error) {
+	if opts.Every <= 0 {
+		opts.Every = 100
+	}
+	if opts.Interval == 0 {
+		opts.Interval = 60 * time.Second
+	}
+	l := &Log{sink: sink, opts: opts, now: time.Now}
 	if last := sink.Last(); len(last) > 0 {
 		seq, ok := recordSeq(last)
 		if !ok {
 			return nil, fmt.Errorf("audit log: %w", errNotAuditLog)
 		}
 		l.seq, l.prev = seq, hashLine(last)
+	}
+	if opts.Checkpoints != nil {
+		if last := opts.Checkpoints.Last(); len(last) > 0 {
+			seq, ok := recordSeq(last)
+			if !ok {
+				return nil, errors.New("audit checkpoints: the last line is not a writgate checkpoint")
+			}
+			l.checkpointed = seq
+		}
 	}
 	return l, nil
 }
@@ -128,7 +175,50 @@ func (l *Log) Append(r *Record, durable bool) (seq uint64, err error) {
 		return 0, l.err
 	}
 	l.seq, l.prev = r.Seq, hashLine(line)
+	if l.opts.Checkpoints != nil {
+		if l.seq-l.checkpointed >= uint64(l.opts.Every) {
+			// A failed checkpoint stops the log, but this record is written.
+			_ = l.checkpoint()
+		} else if l.timer == nil && l.opts.Interval > 0 {
+			l.timer = time.AfterFunc(l.opts.Interval, l.tick)
+		}
+	}
 	return r.Seq, nil
+}
+
+// tick is the interval timer firing.
+func (l *Log) tick() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.timer = nil
+	if !l.closed && l.err == nil {
+		_ = l.checkpoint()
+	}
+}
+
+// checkpoint records the newest record's hash, if it hasn't been yet.
+// l.mu is held.
+func (l *Log) checkpoint() error {
+	if l.timer != nil {
+		l.timer.Stop()
+		l.timer = nil
+	}
+	if l.seq == 0 || l.seq <= l.checkpointed {
+		return nil
+	}
+	line, err := encode(Checkpoint{V: Version, Time: l.now().UTC().Format(timeLayout), Seq: l.seq, Hash: l.prev})
+	if err == nil {
+		err = l.opts.Checkpoints.Write(line, true)
+	}
+	if err != nil {
+		l.err = fmt.Errorf("audit checkpoints: %w", err)
+		return l.err
+	}
+	l.checkpointed = l.seq
+	if l.opts.OnCheckpoint != nil {
+		l.opts.OnCheckpoint(line)
+	}
+	return nil
 }
 
 // Err reports the failure that stopped the Log, or nil.
@@ -138,11 +228,25 @@ func (l *Log) Err() error {
 	return l.err
 }
 
-// Close flushes and closes the sink.
+// Close writes a final checkpoint, then flushes and closes the sinks.
 func (l *Log) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.sink.Close()
+	if l.closed {
+		return nil
+	}
+	l.closed = true
+	var err error
+	if l.opts.Checkpoints != nil {
+		if l.err == nil {
+			err = l.checkpoint()
+		}
+		if l.timer != nil {
+			l.timer.Stop()
+		}
+		err = errors.Join(err, l.opts.Checkpoints.Close())
+	}
+	return errors.Join(err, l.sink.Close())
 }
 
 // encode renders a record as one line, without the newline. HTML escaping

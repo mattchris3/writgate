@@ -2,8 +2,12 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mattchris3/writgate/internal/audit"
 )
 
 func TestRun(t *testing.T) {
@@ -30,6 +34,9 @@ func TestRun(t *testing.T) {
 		{name: "serve with the audit log on stdout", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "-"}, wantCode: 2, wantStderr: "can't be used with the stdio transport"},
 		{name: "serve with an audit log that can't be opened", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "no-such-dir/audit.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
 		{name: "serve with a file that isn't an audit log", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "LICENSE"}, wantCode: 1, wantStderr: "not a writgate audit record"},
+		{name: "audit without a subcommand", args: []string{"audit"}, wantCode: 2, wantStderr: "Usage: writgate audit verify"},
+		{name: "audit verify with a missing log", args: []string{"audit", "verify", "nope.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
+		{name: "serve with a zero checkpoint interval", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--checkpoint-every", "0"}, wantCode: 2, wantStderr: "must be positive"},
 		{name: "unknown command", args: []string{"nope"}, wantCode: 2, wantStderr: `unknown command "nope"`},
 	}
 	for _, tt := range tests {
@@ -46,5 +53,70 @@ func TestRun(t *testing.T) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.wantStderr)
 			}
 		})
+	}
+}
+
+// A log written by one run verifies; edited by hand, it doesn't, and the
+// report names the place.
+func TestAuditVerifyCommand(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "writgate.audit.jsonl")
+	sink, err := audit.OpenFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cps, err := audit.OpenFile(checkpointsPath(logPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := audit.New(sink, audit.Options{Checkpoints: cps})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"cancel_refund", "create_charge", "cancel_refund"} {
+		if _, err := log.Append(&audit.Record{Type: audit.TypeDenied, CallID: "c", Tool: tool, Rule: "default deny"}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := log.Append(&audit.Record{Type: audit.TypeIntent, CallID: "lost", Tool: "create_refund", Request: &audit.Request{Method: "POST", URL: "http://x", IdempotencyKey: "refund-9"}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"audit", "verify", logPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit code = %d\n%s%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"4 records", "chain:       ok", "checkpoints: ok", "covers record 4", "result unknown, 1 call(s)", "Idempotency-Key refund-9", "\nOK\n"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("output is missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	data, _ := os.ReadFile(logPath)
+	edited := strings.Replace(string(data), "create_charge", "list_charges", 1)
+	if err := os.WriteFile(logPath, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if code := run([]string{"audit", "verify", logPath}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d after an edit\n%s", code, stdout.String())
+	}
+	for _, want := range []string{"chain:       BROKEN", "records 2-3", "record 2 was changed"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("output is missing %q:\n%s", want, stdout.String())
+		}
+	}
+	if strings.Contains(stdout.String(), "\nOK\n") {
+		t.Error("a tampered log was reported OK")
+	}
+
+	// Without checkpoints the report says what it couldn't check.
+	stdout.Reset()
+	_ = os.WriteFile(logPath, data, 0o600)
+	if code := run([]string{"audit", "verify", "--checkpoints", "none", logPath}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "only the chain was checked") {
+		t.Errorf("exit code = %d\n%s", code, stdout.String())
 	}
 }
