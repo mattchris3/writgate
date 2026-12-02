@@ -82,14 +82,20 @@ func New(baseURL string, opts Options) (*Client, error) {
 	}, nil
 }
 
+// Redacted stands in for a sensitive value wherever a request or response
+// is written down.
+const Redacted = "[redacted]"
+
 // Prepared is a validated request that has not been sent. It holds no
-// credentials, so it is safe to write to the audit log as it is.
+// credentials. URL can still hold sensitive argument values; SafeURL is
+// the one to write down.
 type Prepared struct {
 	Tool           *tools.Tool
 	Args           map[string]any
 	Method         string
 	Path           string // the resolved path, e.g. "/charges/ch_1/refunds"
 	URL            string // full URL, without credentials
+	SafeURL        string // URL with the values of sensitive arguments replaced by Redacted
 	Header         http.Header
 	Body           []byte // nil when there is no body
 	IdempotencyKey string // empty when the call has none
@@ -127,8 +133,8 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 		return nil, errorResult("Invalid arguments, request not sent: %v", err)
 	}
 
-	path := t.Path
-	query := url.Values{}
+	path, safePath := t.Path, t.Path
+	query, safeQuery := url.Values{}, url.Values{}
 	header := http.Header{}
 	fields := map[string]any{}
 	var whole any
@@ -140,14 +146,24 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 		}
 		switch arg.In {
 		case tools.InPath:
-			path = strings.ReplaceAll(path, "{"+arg.Name+"}", url.PathEscape(scalar(v)))
+			seg := url.PathEscape(scalar(v))
+			path = strings.ReplaceAll(path, "{"+arg.Name+"}", seg)
+			if t.Sensitive[name] {
+				seg = Redacted
+			}
+			safePath = strings.ReplaceAll(safePath, "{"+arg.Name+"}", seg)
 		case tools.InQuery:
-			if list, ok := v.([]any); ok {
-				for _, item := range list {
-					query.Add(arg.Name, scalar(item))
+			items, isList := v.([]any)
+			if !isList {
+				items = []any{v}
+			}
+			for _, item := range items {
+				query.Add(arg.Name, scalar(item))
+				if t.Sensitive[name] {
+					safeQuery.Add(arg.Name, Redacted)
+				} else {
+					safeQuery.Add(arg.Name, scalar(item))
 				}
-			} else {
-				query.Set(arg.Name, scalar(v))
 			}
 		case tools.InHeader:
 			header.Set(arg.Name, scalar(v))
@@ -177,9 +193,11 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 
 	// path is already escaped segment by segment, so join strings rather
 	// than going through url.URL.Path, which would escape it again.
-	full := c.base.String() + path
+	full, safe := c.base.String()+path, c.base.String()+safePath
 	if len(query) > 0 {
 		full += "?" + query.Encode()
+		// Keep the marker readable instead of percent-encoded.
+		safe += "?" + strings.ReplaceAll(safeQuery.Encode(), url.QueryEscape(Redacted), Redacted)
 	}
 
 	return &Prepared{
@@ -188,6 +206,7 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 		Method:         t.Method,
 		Path:           path,
 		URL:            full,
+		SafeURL:        safe,
 		Header:         header,
 		Body:           body,
 		IdempotencyKey: header.Get(IdempotencyHeader),

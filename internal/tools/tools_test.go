@@ -371,3 +371,20 @@ func buildYAML(t *testing.T, path, method, opYAML string) ([]*Tool, []string, er
 	}
 	return Build(doc)
 }
+
+func TestSensitiveFields(t *testing.T) {
+	ts := byName(t, load(t, "../../server/testdata/cards.openapi.yaml"))
+	got := ts["verify_card"].Sensitive
+	want := []string{"card_number", "card_token", "cvv", "pin", "session_token"}
+	if len(got) != len(want) {
+		t.Fatalf("Sensitive = %v, want %v", got, want)
+	}
+	for _, name := range want {
+		if !got[name] {
+			t.Errorf("%s isn't marked sensitive: %v", name, got)
+		}
+	}
+	if len(byName(t, load(t, "payments.openapi.json"))["create_refund"].Sensitive) != 0 {
+		t.Error("the payments spec marks nothing sensitive")
+	}
+}
