@@ -26,13 +26,18 @@ type FileSink struct {
 	last []byte
 }
 
-// OpenFile opens or creates an audit log file. A final line with no
+// OpenFile opens or creates an audit log file and locks it, so two writgate
+// processes can't interleave records in one log. A final line with no
 // newline is a write that was cut off by a crash; it is removed, so the
 // file always ends on a whole record.
 func OpenFile(path string) (*FileSink, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open audit log: %w", err)
+	}
+	if err := lock(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is in use by another writgate: one log has one writer", path)
 	}
 	s := &FileSink{f: f}
 	if err := s.readTail(); err != nil {
@@ -77,14 +82,12 @@ func (s *FileSink) readTail() error {
 	if whole < 0 {
 		whole = 0
 	}
+	// Opening some other file by mistake must fail, and must not change it.
+	if s.last != nil && !isRecord(s.last) {
+		return errNotAuditLog
+	}
 	if whole < info.Size() {
-		// Only cut a file that is clearly an audit log: opening some other
-		// file by mistake must not change it.
-		if s.last == nil && whole == 0 {
-			if !bytes.HasPrefix(tail, []byte(`{"v":`)) {
-				return errNotAuditLog
-			}
-		} else if !isRecord(s.last) {
+		if s.last == nil && !bytes.HasPrefix(tail, []byte(`{"v":`)) {
 			return errNotAuditLog
 		}
 		if err := s.f.Truncate(whole); err != nil {

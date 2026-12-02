@@ -19,12 +19,12 @@ Usage:
 Commands:
   serve          Serve an OpenAPI spec as MCP tools over stdio
   tools <spec>   List the MCP tools an OpenAPI spec turns into
+  audit verify   Check the audit log's hash chain and checkpoints
   version        Print the writgate version
   help           Show this help
 
 Planned for v0.1 (see docs/SPEC.md):
   serve --transport http
-  audit verify   Check the audit log's hash chain and checkpoints
   audit recover  Resolve calls whose result is unknown
 `
 
@@ -43,6 +43,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "serve":
 		return runServe(args[1:], stderr)
+	case "audit":
+		return runAudit(args[1:], stdout, stderr)
 	case "tools":
 		return runTools(args[1:], stdout, stderr)
 	case "help", "--help", "-h":
