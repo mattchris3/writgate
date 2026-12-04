@@ -1,13 +1,19 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/mattchris3/writgate/internal/audit"
+	"github.com/mattchris3/writgate/internal/openapi"
+	"github.com/mattchris3/writgate/internal/recovery"
+	"github.com/mattchris3/writgate/internal/tools"
+	"github.com/mattchris3/writgate/internal/upstream"
 )
 
 // checkpointsPath is where a log's checkpoints go unless a flag says
@@ -17,11 +23,98 @@ func checkpointsPath(log string) string {
 }
 
 func runAudit(args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 && args[0] == "verify" {
-		return runAuditVerify(args[1:], stdout, stderr)
+	if len(args) > 0 {
+		switch args[0] {
+		case "verify":
+			return runAuditVerify(args[1:], stdout, stderr)
+		case "recover":
+			return runAuditRecover(args[1:], stdout, stderr)
+		}
 	}
-	fmt.Fprint(stderr, "Usage: writgate audit verify [--checkpoints FILE] [LOG]\n")
+	fmt.Fprint(stderr, "Usage: writgate audit verify [--checkpoints FILE] [LOG]\n"+
+		"       writgate audit recover --spec FILE --upstream URL [LOG]\n")
 	return 2
+}
+
+// runAuditRecover implements `writgate audit recover`: settle the calls
+// whose result is unknown by looking them up in the API, without serving.
+// It writes to the log, so it can't run while writgate is serving on the
+// same log; serve does the same thing when it starts. Exit code 0 means
+// nothing is left unknown.
+func runAuditRecover(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("audit recover", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	spec := fs.String("spec", "", "OpenAPI 3.0/3.1 spec file (required)")
+	up := fs.String("upstream", "", "base URL of the API (required)")
+	cpFlag := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
+	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
+	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each lookup")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: %s=... writgate audit recover --spec FILE --upstream URL [LOG]\n\nLOG defaults to %s.\n\n", apiKeyEnv, defaultAuditLog)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *spec == "" || *up == "" || fs.NArg() > 1 {
+		fs.Usage()
+		return 2
+	}
+	logPath := defaultAuditLog
+	if fs.NArg() == 1 {
+		logPath = fs.Arg(0)
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "writgate: %v\n", err)
+		return 1
+	}
+	// Don't create a log just to find it empty.
+	if _, err := os.Stat(logPath); err != nil {
+		return fail(fmt.Errorf("open audit log: %w", err))
+	}
+	doc, err := openapi.LoadFile(*spec, openapi.Options{AllowRemoteRefs: *remote})
+	if err != nil {
+		return fail(err)
+	}
+	ts, _, err := tools.Build(doc)
+	if err != nil {
+		return fail(err)
+	}
+	key := os.Getenv(apiKeyEnv)
+	client, err := upstream.New(*up, upstream.Options{APIKey: key, Timeout: *timeout, UserAgent: "writgate/" + resolveVersion()})
+	if err != nil {
+		return fail(err)
+	}
+	if *cpFlag == "" {
+		*cpFlag = checkpointsPath(logPath)
+	}
+	log, err := openAudit(logPath, *cpFlag, audit.Options{})
+	if err != nil {
+		return fail(err)
+	}
+
+	count := 0
+	unresolved, err := recoverPending(context.Background(), logPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: []string{key}},
+		func(s recovery.Settled) {
+			count++
+			fmt.Fprintf(stdout, "record %d  %s  %-11s  %s\n", s.Intent.Seq, s.Intent.Tool, s.Result, s.Detail)
+		})
+	if closeErr := log.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fail(err)
+	}
+	switch {
+	case count == 0:
+		fmt.Fprintln(stdout, "nothing to recover: no call has an unknown result")
+	case len(unresolved) > 0:
+		fmt.Fprintf(stdout, "\n%d of %d call(s) still unknown\n", len(unresolved), count)
+		return 1
+	default:
+		fmt.Fprintf(stdout, "\n%d call(s) settled\n", count)
+	}
+	return 0
 }
 
 // runAuditVerify implements `writgate audit verify`. It only reads, so it

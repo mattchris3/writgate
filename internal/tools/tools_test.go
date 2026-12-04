@@ -388,3 +388,32 @@ func TestSensitiveFields(t *testing.T) {
 		t.Error("the payments spec marks nothing sensitive")
 	}
 }
+
+func TestLookup(t *testing.T) {
+	doc, err := openapi.LoadFile("../../examples/payments-api/openapi.json", openapi.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, _, err := Build(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := byName(t, built)
+	if ts["create_refund"].Lookup != "list_refunds" || ts["create_charge"].Lookup != "list_charges" || ts["cancel_refund"].Lookup != "" {
+		t.Errorf("lookups: create_refund %q, create_charge %q, cancel_refund %q",
+			ts["create_refund"].Lookup, ts["create_charge"].Lookup, ts["cancel_refund"].Lookup)
+	}
+
+	// A lookup that can't work is a startup error, not a surprise during recovery.
+	for spec, want := range map[string]string{
+		"x-writgate-lookup: no_such_tool": "is not a tool",
+		"x-writgate-lookup: post_a":       "is not read-only",
+	} {
+		if _, _, err := buildYAML(t, "/a", "post", spec); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", spec, err, want)
+		}
+	}
+	if _, _, err := buildYAML(t, "/a", "get", "x-writgate-lookup: get_a"); err == nil || !strings.Contains(err.Error(), `no "idempotency_key" query parameter`) {
+		t.Errorf("lookup without the key parameter: err = %v", err)
+	}
+}

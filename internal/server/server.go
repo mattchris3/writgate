@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -32,7 +33,11 @@ type Config struct {
 	// Secrets are values to keep out of the audit log wherever they appear,
 	// such as the upstream API key.
 	Secrets []string
-	Logger  *slog.Logger // nil discards logs
+	// Unresolved are the intent records of calls whose result is still
+	// unknown after recovery. Each blocks a new attempt at the same action
+	// under a different Idempotency-Key.
+	Unresolved []audit.Record
+	Logger     *slog.Logger // nil discards logs
 }
 
 // gate is what every call goes through.
@@ -42,6 +47,41 @@ type gate struct {
 	audit   *audit.Log
 	secrets []string
 	logger  *slog.Logger
+
+	mu         sync.Mutex
+	unresolved map[string]unresolved // by action
+}
+
+// unresolved is a call whose result is unknown.
+type unresolved struct {
+	seq    uint64 // of its intent
+	callID string
+	key    string // its Idempotency-Key
+}
+
+// action identifies what a call does, whatever key it carries: the tool
+// and its arguments without the Idempotency-Key. args are the redacted
+// arguments as written to the log, so a new call can be compared with a
+// call read back from it.
+func action(t *tools.Tool, args []byte) string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(args, &m) != nil {
+		return t.Name() + " " + string(args)
+	}
+	for name, arg := range t.Args {
+		if arg.In == tools.InHeader && strings.EqualFold(arg.Name, upstream.IdempotencyHeader) {
+			delete(m, name)
+		}
+	}
+	rest, _ := json.Marshal(m) // keys sorted
+	return t.Name() + " " + string(rest)
+}
+
+// UnresolvedMessage is the result text for a call refused because an
+// earlier attempt at the same action has an unknown result.
+func UnresolvedMessage(tool, key string) string {
+	return fmt.Sprintf("Refused by writgate: an earlier %s with the same arguments has an unknown result, so it may already have happened. "+
+		"Retry with the same Idempotency-Key (%s), which cannot apply it twice, or ask an operator to run `writgate audit recover`. Request not sent.", tool, key)
 }
 
 // New builds the MCP server. Decisions are made once, at startup: one
@@ -54,7 +94,16 @@ func New(cfg Config) (*mcp.Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	g := &gate{client: cfg.Client, policy: cfg.Policy, audit: cfg.Audit, secrets: cfg.Secrets, logger: logger}
+	g := &gate{client: cfg.Client, policy: cfg.Policy, audit: cfg.Audit, secrets: cfg.Secrets, logger: logger, unresolved: map[string]unresolved{}}
+	byName := map[string]*tools.Tool{}
+	for _, t := range cfg.Tools {
+		byName[t.Name()] = t
+	}
+	for _, intent := range cfg.Unresolved {
+		if t, ok := byName[intent.Tool]; ok && !t.ReadOnly() && intent.Request != nil {
+			g.unresolved[action(t, intent.Arguments)] = unresolved{seq: intent.Seq, callID: intent.CallID, key: intent.Request.IdempotencyKey}
+		}
+	}
 
 	s := mcp.NewServer(&mcp.Implementation{Name: cfg.Name, Version: cfg.Version}, &mcp.ServerOptions{Logger: logger})
 	known := map[string]*tools.Tool{}
@@ -118,6 +167,26 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 		}
 		intent.Redacted = red.TakePaths()
 
+		// A write is refused while an earlier attempt at the same action
+		// is unresolved, unless it reuses that attempt's key: the API then
+		// answers with the first result instead of applying it again.
+		act, key := "", ""
+		if !t.ReadOnly() && p != nil {
+			act, key = action(t, intent.Arguments), intent.Request.IdempotencyKey
+			g.mu.Lock()
+			earlier, blocked := g.unresolved[act]
+			g.mu.Unlock()
+			if blocked && (key == "" || key != earlier.key) {
+				intent.Type, intent.Request = audit.TypeDenied, nil
+				intent.Rule = fmt.Sprintf("unresolved call: record %d", earlier.seq)
+				g.logger.Warn("call refused: an earlier attempt is unresolved", "tool", t.Name(), "record", earlier.seq)
+				if _, err := g.audit.Append(intent, true); err != nil {
+					g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
+				}
+				return refusal(UnresolvedMessage(t.Name(), earlier.key)), nil
+			}
+		}
+
 		// The intent must be safely stored before anything is sent. If it
 		// can't be, the call is refused.
 		seq, err := g.audit.Append(intent, true)
@@ -156,9 +225,41 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 		if _, err := g.audit.Append(outcome, false); err != nil {
 			g.logger.Error("audit log failed after a call was made; its result is not recorded and no more calls are accepted",
 				"tool", t.Name(), "call_id", intent.CallID, "intent_seq", seq, "err", err)
+			return result, nil
+		}
+		if act != "" {
+			g.settle(act, key, intent, outcome)
 		}
 		return result, nil
 	}
+}
+
+// settle keeps the unresolved calls up to date after a write.
+func (g *gate) settle(act, key string, intent, outcome *audit.Record) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if outcome.Result == audit.ResultUnknown {
+		if _, already := g.unresolved[act]; !already {
+			g.unresolved[act] = unresolved{seq: intent.Seq, callID: intent.CallID, key: key}
+		}
+		return
+	}
+	// A retry with the same key that the API accepted settles the earlier
+	// attempt: whichever of the two reached it, it was applied once.
+	earlier, ok := g.unresolved[act]
+	if !ok || outcome.Response == nil || outcome.Response.Status < 200 || outcome.Response.Status > 299 {
+		return
+	}
+	rec := &audit.Record{
+		Type: audit.TypeRecovered, CallID: earlier.callID, IntentSeq: earlier.seq, Tool: intent.Tool,
+		Result: audit.ResultApplied,
+		Error:  fmt.Sprintf("settled by record %d, a retry with the same Idempotency-Key that the API accepted", outcome.Seq),
+	}
+	if _, err := g.audit.Append(rec, true); err != nil {
+		g.logger.Error("audit log failed; refusing calls", "tool", intent.Tool, "err", err)
+		return
+	}
+	delete(g.unresolved, act)
 }
 
 // denyHidden answers a tools/call for a hidden tool with a denial result,

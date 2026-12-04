@@ -234,7 +234,7 @@ func TestUnknownResultsAreListed(t *testing.T) {
 		t.Fatalf("report = %+v", rep)
 	}
 	got := rep.Unknown[0].CallID + " " + rep.Unknown[1].CallID
-	if got != "timeout crashed" && got != "crashed timeout" {
+	if got != "crashed timeout" {
 		t.Errorf("unknown = %s", got)
 	}
 }
