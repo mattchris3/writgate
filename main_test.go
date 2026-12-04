@@ -2,6 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,6 +41,8 @@ func TestRun(t *testing.T) {
 		{name: "audit without a subcommand", args: []string{"audit"}, wantCode: 2, wantStderr: "Usage: writgate audit verify"},
 		{name: "audit verify with a missing log", args: []string{"audit", "verify", "nope.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
 		{name: "serve with a zero checkpoint interval", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--checkpoint-every", "0"}, wantCode: 2, wantStderr: "must be positive"},
+		{name: "audit recover without flags", args: []string{"audit", "recover"}, wantCode: 2, wantStderr: "writgate audit recover --spec FILE --upstream URL"},
+		{name: "audit recover with a missing log", args: []string{"audit", "recover", "--spec", "examples/payments-api/openapi.json", "--upstream", "http://localhost:1", "nope.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
 		{name: "unknown command", args: []string{"nope"}, wantCode: 2, wantStderr: `unknown command "nope"`},
 	}
 	for _, tt := range tests {
@@ -118,5 +124,60 @@ func TestAuditVerifyCommand(t *testing.T) {
 	_ = os.WriteFile(logPath, data, 0o600)
 	if code := run([]string{"audit", "verify", "--checkpoints", "none", logPath}, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "only the chain was checked") {
 		t.Errorf("exit code = %d\n%s", code, stdout.String())
+	}
+}
+
+// A refund cut off by a crash is settled by `audit recover`, and then
+// `audit verify` has nothing left to report.
+func TestAuditRecoverCommand(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer sk_test_recover" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		data := `[]`
+		if r.URL.Path == "/charges/ch_1/refunds" && r.URL.Query().Get("idempotency_key") == "refund-9" {
+			data = `[{"id":"re_77","idempotency_key":"refund-9"}]`
+		}
+		_, _ = io.WriteString(w, `{"data":`+data+`,"has_more":false}`)
+	}))
+	defer api.Close()
+	t.Setenv(apiKeyEnv, "sk_test_recover")
+
+	logPath := filepath.Join(t.TempDir(), "writgate.audit.jsonl")
+	log, err := openAudit(logPath, checkpointsPath(logPath), audit.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"refund-9", "refund-10"} {
+		if _, err := log.Append(&audit.Record{
+			Type: audit.TypeIntent, CallID: "call-" + key, Tool: "create_refund",
+			Arguments: json.RawMessage(`{"Idempotency-Key":"` + key + `","charge_id":"ch_1"}`),
+			Request:   &audit.Request{Method: "POST", URL: api.URL + "/charges/ch_1/refunds", IdempotencyKey: key},
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	args := []string{"audit", "recover", "--spec", "examples/payments-api/openapi.json", "--upstream", api.URL, logPath}
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit code = %d\n%s%s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"record 1  create_refund  applied", "re_77", "record 2  create_refund  not_applied", "2 call(s) settled"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("output is missing %q:\n%s", want, stdout.String())
+		}
+	}
+
+	stdout.Reset()
+	if code := run(args, &stdout, &stderr); code != 0 || !strings.Contains(stdout.String(), "nothing to recover") {
+		t.Errorf("second run: exit code = %d\n%s", code, stdout.String())
+	}
+	stdout.Reset()
+	if code := run([]string{"audit", "verify", logPath}, &stdout, &stderr); code != 0 || strings.Contains(stdout.String(), "result unknown") {
+		t.Errorf("verify after recover: exit code = %d\n%s", code, stdout.String())
 	}
 }

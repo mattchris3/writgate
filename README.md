@@ -15,7 +15,7 @@ It's built for teams that own an API, such as a fintech exposing a payments API,
 | **01 · Point at your OpenAPI spec** | Each operation becomes one MCP tool, with a typed input schema. Writes are marked destructive. |
 | **02 · Set a policy** | Allow or deny tools by name. Deny by default, and deny always wins. Denied tools are hidden from the agent. |
 | **03 · Every call is written down** | An *intent* record before the request, an *outcome* record after. No record, no action. Secrets are masked. |
-| **04 · Verify & recover** | `writgate audit verify` checks the hash chain and checkpoints. `writgate audit recover` resolves interrupted calls by Idempotency-Key. |
+| **04 · Verify & recover** | `writgate audit verify` checks the hash chain and checkpoints. `writgate audit recover` settles interrupted calls by Idempotency-Key. |
 
 ## Quickstart
 
@@ -108,6 +108,22 @@ TAMPERED OR DAMAGED, 1 problem(s):
 - **Checkpoints** ("record 5 had this hash at this time") are written to a second file and to stderr every 100 records, after 60 seconds, and at shutdown. They catch a log rewritten with all its hashes recomputed, or cut short. Send the stderr copy somewhere the machine running writgate can't rewrite.
 - It also lists calls whose **result is unknown**: an intent with no outcome.
 - The exit code is 1 when the log isn't intact, so it can run in a scheduled job.
+
+### Recover interrupted calls
+
+If writgate is killed mid-refund, the log has an intent and no outcome: the refund may or may not have happened. On its next start, or with `writgate audit recover`, writgate asks the API by Idempotency-Key and writes down the answer:
+
+```sh
+$ writgate audit recover --spec ./openapi.json --upstream https://api.example.com
+record 1  create_refund  applied      the API has re_Ty7VpulJYRYJ8ihUaODX for this Idempotency-Key
+
+1 call(s) settled
+```
+
+- The spec says where to look: `x-writgate-lookup: list_refunds` on the write operation, naming a read-only operation with an `idempotency_key` query parameter.
+- Recovery only reads. It never sends the write again.
+- Until a call is settled, the same action under a **different** key is refused, so an agent can't refund twice by retrying. A retry with the **same** key goes through.
+- An API with no lookup by key leaves the call `unknown`, for a person to settle.
 
 ### Policy
 
