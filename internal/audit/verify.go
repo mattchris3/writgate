@@ -20,7 +20,8 @@ type Report struct {
 	// empty list means it is intact.
 	Problems []Problem
 	// Unknown are the calls whose result isn't recorded: an intent with no
-	// outcome, or an outcome saying no response came back.
+	// outcome, or an outcome saying no response came back, that no
+	// recovered record has settled since.
 	Unknown []Record
 	// CutOff says the last line has no newline: a write was interrupted. It
 	// is removed the next time writgate opens the log.
@@ -54,9 +55,10 @@ func (p Problem) String() string {
 // Report.
 func Verify(log, checkpoints io.Reader) (*Report, error) {
 	rep := &Report{}
-	hashes := map[uint64]string{} // by record number
-	open := map[uint64]Record{}
-	var openOrder []uint64
+	hashes := map[uint64]string{}  // by record number
+	open := map[uint64]Record{}    // intents with no outcome yet
+	unknown := map[uint64]Record{} // intents whose result isn't settled
+	var order []uint64
 
 	in := bufio.NewReader(log)
 	prev, last := "", uint64(0) // the previous line's hash and record number
@@ -93,8 +95,8 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 
 		switch r.Type {
 		case TypeIntent:
-			open[n] = r
-			openOrder = append(openOrder, n)
+			open[n], unknown[n] = r, r
+			order = append(order, n)
 		case TypeOutcome:
 			intent, ok := open[r.IntentSeq]
 			if !ok || intent.CallID != r.CallID {
@@ -102,13 +104,22 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 				break
 			}
 			delete(open, r.IntentSeq)
-			if r.Result == ResultUnknown {
-				rep.Unknown = append(rep.Unknown, intent)
+			if r.Result != ResultUnknown {
+				delete(unknown, r.IntentSeq)
+			}
+		case TypeRecovered:
+			intent, ok := unknown[r.IntentSeq]
+			if !ok || intent.CallID != r.CallID {
+				rep.problem(n, n, fmt.Sprintf("recovers intent %d, which isn't a call with an unknown result", r.IntentSeq))
+				break
+			}
+			if r.Result != ResultUnknown {
+				delete(unknown, r.IntentSeq)
 			}
 		}
 	}
-	for _, n := range openOrder {
-		if intent, ok := open[n]; ok {
+	for _, n := range order {
+		if intent, ok := unknown[n]; ok {
 			rep.Unknown = append(rep.Unknown, intent)
 		}
 	}

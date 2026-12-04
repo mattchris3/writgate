@@ -26,6 +26,7 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
 - **Annotations:** GET/HEAD get `readOnlyHint`; PUT/DELETE get `idempotentHint`. Every write is `destructiveHint: true` unless `x-writgate-destructive: false`.
 - **Input schema:** flat. Path, query and header params plus the body's top-level fields go in one object; the body is nested under `body` only on a clash or when it isn't an object. Required fields are marked, `additionalProperties: false`, all `$ref`s are inlined, FastAPI's auto-titles are dropped, and `anyOf [X, null]` collapses to X. Cookie params aren't supported. Auth/security headers are never exposed.
 - `Idempotency-Key` is an ordinary argument the agent supplies.
+- Other extensions: `x-writgate-sensitive: true` on a parameter or schema property keeps its value out of the audit log, and `x-writgate-lookup` names a write's recovery lookup (both in section 6).
 - Arguments are validated before any request is sent; a failure is a tool error, with plain-language messages.
 - **2xx:** the JSON body as text. If there's a response schema, it becomes the `outputSchema` and the body is also returned as `structuredContent`. 204 has a fixed message.
 - **4xx/5xx and unreachable upstream:** `isError: true`, "HTTP <code> <text> from <METHOD> <path>: <body>". FastAPI 422 is flattened to `loc: msg; …`.
@@ -63,10 +64,13 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
   - After any failed write the log is stopped and every later call is refused until writgate is restarted.
   - On startup a final line cut off by a crash is removed.
 - **Recovery:**
-  - On startup and with `writgate audit recover`, writgate finds orphaned intents.
-  - It looks each one up upstream by Idempotency-Key (read-only) and writes a `recovered` outcome.
-  - While a call is unresolved, a new attempt at the same action under a different key is refused.
-  - The upstream record is the source of truth; the key is the shared reference used to find it.
+  - A call's result is unknown when its intent has no outcome (writgate stopped in between) or its outcome says no response came back.
+  - On startup and with `writgate audit recover --spec FILE --upstream URL [LOG]`, writgate looks each one up upstream by Idempotency-Key (read-only) and writes a `recovered` record: `intent_seq`, the lookup `request` and `response`, and a `result` of `applied`, `not_applied` or `unknown`, with the reason in `error`.
+  - **Which lookup:** the write operation names it in the spec, `x-writgate-lookup: <read-only tool>`. That tool must have an `idempotency_key` query parameter; it is called with the arguments the two tools share plus the key. A bad name stops writgate at startup.
+  - **Applied** means a returned object carries the same `idempotency_key`. The response is a list, or an object with a `data` list. An empty list or a 404 is `not_applied`. Anything else is `unknown`: no lookup named, no key, the API unreachable, or results that don't show the key (an API that ignored the parameter must not count as a match). An unknown call is tried again on the next run.
+  - A read-only call, or one whose request was never built, is settled as `not_applied` without a lookup.
+  - While a call is unresolved, a new attempt at the same action (same tool and arguments) under a different key is refused and written as `denied`. A retry with the same key is let through, and once the API accepts it the earlier attempt is recorded as `applied`.
+  - The upstream record is the source of truth; the key is the shared reference used to find it. APIs with no lookup by key (the Stripe style, where the only check is to replay the request) are left `unknown` in v0.1, for a person to settle.
 - **Tamper evidence:**
   - **Hash chain:** each record's `prev` is the SHA-256 of the previous line's exact bytes.
   - **Head-hash checkpoints:** `{"v", "time", "seq", "hash"}`, saying record `seq` had this hash at this time. They are appended to a separate file (`--audit-checkpoints`, by default `<log>.checkpoints.jsonl` next to the log) and printed to stderr (Cloud Logging with a retention lock; Postgres later). One is written every 100 records (`--checkpoint-every`), 60 s after a record that has none (`--checkpoint-interval`), and at shutdown. A checkpoint that can't be written stops the log.
