@@ -17,6 +17,7 @@ import (
 	"github.com/mattchris3/writgate/internal/audit"
 	"github.com/mattchris3/writgate/internal/openapi"
 	"github.com/mattchris3/writgate/internal/policy"
+	"github.com/mattchris3/writgate/internal/recovery"
 	"github.com/mattchris3/writgate/internal/server"
 	"github.com/mattchris3/writgate/internal/tools"
 	"github.com/mattchris3/writgate/internal/upstream"
@@ -143,35 +144,73 @@ func buildServer(spec, up, policyFile, auditPath, cpPath string, opts audit.Opti
 	}
 	// The audit log is opened last, so a mistake in the flags above doesn't
 	// leave an empty log file behind.
-	sink, err := audit.OpenFile(auditPath)
+	log, err := openAudit(auditPath, cpPath, opts)
 	if err != nil {
 		return nil, nil, err
-	}
-	cps, err := audit.OpenFile(cpPath)
-	if err != nil {
-		_ = sink.Close()
-		return nil, nil, err
-	}
-	opts.Checkpoints = cps
-	log, err := audit.New(sink, opts)
-	if err != nil {
-		_, _ = sink.Close(), cps.Close()
-		return nil, nil, fmt.Errorf("%s: %w", auditPath, err)
 	}
 	logger.Info("audit log open", "path", auditPath, "checkpoints", cpPath)
+
+	// Settle what an earlier run left unknown before taking new calls.
+	unresolved, err := recoverPending(context.Background(), auditPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: []string{key}},
+		func(s recovery.Settled) {
+			logger.Warn("recovered a call with an unknown result", "record", s.Intent.Seq, "tool", s.Intent.Tool, "result", s.Result, "detail", s.Detail)
+		})
+	if err != nil {
+		_ = log.Close()
+		return nil, nil, err
+	}
 	srv, err := server.New(server.Config{
-		Name:    "writgate",
-		Version: resolveVersion(),
-		Tools:   ts,
-		Client:  client,
-		Policy:  pol,
-		Audit:   log,
-		Secrets: []string{key},
-		Logger:  logger,
+		Name:       "writgate",
+		Version:    resolveVersion(),
+		Tools:      ts,
+		Client:     client,
+		Policy:     pol,
+		Audit:      log,
+		Secrets:    []string{key},
+		Unresolved: unresolved,
+		Logger:     logger,
 	})
 	if err != nil {
 		_ = log.Close()
 		return nil, nil, err
 	}
 	return srv, log, nil
+}
+
+// openAudit opens the audit log and its checkpoints file for writing.
+func openAudit(auditPath, cpPath string, opts audit.Options) (*audit.Log, error) {
+	sink, err := audit.OpenFile(auditPath)
+	if err != nil {
+		return nil, err
+	}
+	cps, err := audit.OpenFile(cpPath)
+	if err != nil {
+		_ = sink.Close()
+		return nil, err
+	}
+	opts.Checkpoints = cps
+	log, err := audit.New(sink, opts)
+	if err != nil {
+		_, _ = sink.Close(), cps.Close()
+		return nil, fmt.Errorf("%s: %w", auditPath, err)
+	}
+	return log, nil
+}
+
+// recoverPending settles the calls the log at auditPath leaves unknown and
+// returns the ones that are still unknown afterwards.
+func recoverPending(ctx context.Context, auditPath string, r *recovery.Recoverer, report func(recovery.Settled)) ([]audit.Record, error) {
+	pending, err := recovery.Pending(auditPath)
+	if err != nil {
+		return nil, err
+	}
+	settled, err := r.Run(ctx, pending)
+	var unresolved []audit.Record
+	for _, s := range settled {
+		report(s)
+		if s.Result == audit.ResultUnknown {
+			unresolved = append(unresolved, s.Intent)
+		}
+	}
+	return unresolved, err
 }

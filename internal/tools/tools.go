@@ -49,7 +49,16 @@ type Tool struct {
 	// written to the audit log: those marked "format: password" or
 	// "x-writgate-sensitive: true" anywhere in the request or response.
 	Sensitive map[string]bool
+	// Lookup is the read-only tool that finds this call's result by
+	// Idempotency-Key when it is unknown, from "x-writgate-lookup". It is
+	// called with the arguments the two tools share plus LookupKeyArg.
+	// Empty when the operation names none.
+	Lookup string
 }
+
+// LookupKeyArg is the argument of a lookup tool that takes the
+// Idempotency-Key to search for.
+const LookupKeyArg = "idempotency_key"
 
 // Name is the tool's name.
 func (t *Tool) Name() string { return t.Def.Name }
@@ -68,6 +77,7 @@ const (
 	extName        = "x-writgate-name"
 	extDestructive = "x-writgate-destructive"
 	extSensitive   = "x-writgate-sensitive"
+	extLookup      = "x-writgate-lookup"
 )
 
 var (
@@ -104,6 +114,26 @@ func Build(doc *v3.Document) (tools []*Tool, warnings []string, err error) {
 			}
 			seen[t.Name()] = call
 			tools = append(tools, t)
+		}
+	}
+	// A lookup must name a read-only tool that can search by key: a typo
+	// here would only show up when a call needs recovering.
+	byName := map[string]*Tool{}
+	for _, t := range tools {
+		byName[t.Name()] = t
+	}
+	for _, t := range tools {
+		if t.Lookup == "" {
+			continue
+		}
+		target, ok := byName[t.Lookup]
+		switch {
+		case !ok:
+			return nil, nil, fmt.Errorf("%s: %s names %q, which is not a tool", t.Name(), extLookup, t.Lookup)
+		case !target.ReadOnly():
+			return nil, nil, fmt.Errorf("%s: %s names %q, which is not read-only", t.Name(), extLookup, t.Lookup)
+		case target.Args[LookupKeyArg].In != InQuery:
+			return nil, nil, fmt.Errorf("%s: %s names %q, which has no %q query parameter", t.Name(), extLookup, t.Lookup, LookupKeyArg)
 		}
 	}
 	return tools, warnings, nil
@@ -237,6 +267,9 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 		return nil, "", fmt.Errorf("response schema: %w", err)
 	}
 
+	if n := extension(op, extLookup); n != nil {
+		t.Lookup = n.Value
+	}
 	markSensitive(input, t.Sensitive)
 	markSensitive(output, t.Sensitive)
 

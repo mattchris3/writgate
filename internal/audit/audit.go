@@ -26,9 +26,10 @@ const Version = 1
 
 // Record types.
 const (
-	TypeIntent  = "intent"
-	TypeOutcome = "outcome"
-	TypeDenied  = "denied"
+	TypeIntent    = "intent"
+	TypeOutcome   = "outcome"
+	TypeDenied    = "denied"
+	TypeRecovered = "recovered"
 )
 
 // Results of an outcome record. Whether the API accepted the call is told
@@ -37,6 +38,13 @@ const (
 	ResultCompleted = "completed" // a response came back
 	ResultNotSent   = "not_sent"  // the request never left writgate
 	ResultUnknown   = "unknown"   // the request was sent and no response came back
+)
+
+// Results of a recovered record, which settles a call whose result was
+// unknown. ResultUnknown is used again when it still can't be settled.
+const (
+	ResultApplied    = "applied"     // the API has the call's result
+	ResultNotApplied = "not_applied" // the API has no trace of the call
 )
 
 // timeLayout is fixed-width UTC with milliseconds, so times line up and
@@ -51,15 +59,15 @@ type Record struct {
 	Time      string          `json:"time"`                 //
 	Type      string          `json:"type"`                 //
 	CallID    string          `json:"call_id"`              // shared by a call's intent and outcome
-	IntentSeq uint64          `json:"intent_seq,omitempty"` // outcome: the seq of its intent
+	IntentSeq uint64          `json:"intent_seq,omitempty"` // outcome, recovered: the seq of the intent
 	Client    string          `json:"client,omitempty"`     // the MCP client, as "name/version"
 	Tool      string          `json:"tool"`                 //
 	Arguments json.RawMessage `json:"arguments,omitempty"`  // as the agent sent them, redacted
 	Rule      string          `json:"rule,omitempty"`       // the policy rule that decided
 	Policy    string          `json:"policy,omitempty"`     // digest of the policy in force
-	Request   *Request        `json:"request,omitempty"`    // intent: what will be sent
-	Result    string          `json:"result,omitempty"`     // outcome: one of the Result constants
-	Error     string          `json:"error,omitempty"`      // outcome: why there is no response
+	Request   *Request        `json:"request,omitempty"`    // intent: what will be sent; recovered: the lookup
+	Result    string          `json:"result,omitempty"`     // outcome, recovered: one of the Result constants
+	Error     string          `json:"error,omitempty"`      // why there is no response, or how the result was settled
 	Duration  *int64          `json:"duration_ms,omitempty"`
 	Response  *Response       `json:"response,omitempty"` // outcome: what came back
 	Redacted  []string        `json:"redacted,omitempty"` // paths of the values replaced in this record

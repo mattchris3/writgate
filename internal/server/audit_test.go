@@ -35,8 +35,9 @@ type audited struct {
 }
 
 type auditOpts struct {
-	spec string
-	sink func(audit.Sink) audit.Sink // wraps the file sink, to inject failures
+	spec       string
+	sink       func(audit.Sink) audit.Sink // wraps the file sink, to inject failures
+	unresolved []audit.Record
 }
 
 func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
@@ -54,16 +55,17 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	}
 
 	a := &audited{path: filepath.Join(t.TempDir(), "audit.jsonl")}
-	a.api = func(w http.ResponseWriter, _ *http.Request) {
+	a.setAPI(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"re_1","amount":500}`)
-	}
+	})
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		a.mu.Lock()
 		a.seen = append(a.seen, r.Method+" "+r.URL.String()+" "+string(body))
+		respond := a.api
 		a.mu.Unlock()
-		a.api(w, r)
+		respond(w, r)
 	}))
 	t.Cleanup(api.Close)
 	client, err := upstream.New(api.URL, upstream.Options{APIKey: apiKey})
@@ -85,7 +87,7 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	}
 	t.Cleanup(func() { _ = log.Close() })
 
-	srv, err := New(Config{Name: "writgate", Version: "test", Tools: ts, Client: client, Policy: p, Audit: log, Secrets: []string{apiKey}})
+	srv, err := New(Config{Name: "writgate", Version: "test", Tools: ts, Client: client, Policy: p, Audit: log, Secrets: []string{apiKey}, Unresolved: o.unresolved})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +103,12 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	t.Cleanup(func() { _ = cs.Close() })
 	a.session = cs
 	return a
+}
+
+func (a *audited) setAPI(f func(w http.ResponseWriter, r *http.Request)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.api = f
 }
 
 func (a *audited) call(t *testing.T, name string, args map[string]any) *mcp.CallToolResult {
@@ -148,12 +156,12 @@ func TestAllowedCallWritesIntentThenOutcome(t *testing.T) {
 	a := startAudited(t, demo, auditOpts{})
 	// When the request reaches the API, the intent must already be in the file.
 	intentFirst := false
-	a.api = func(w http.ResponseWriter, _ *http.Request) {
+	a.setAPI(func(w http.ResponseWriter, _ *http.Request) {
 		data, _ := os.ReadFile(a.path)
 		intentFirst = a.hits() == 1 && strings.Contains(string(data), `"type":"intent"`) && bytes.HasSuffix(data, []byte("\n"))
 		w.WriteHeader(http.StatusCreated)
 		_, _ = io.WriteString(w, `{"id":"re_1","amount":500}`)
-	}
+	})
 	res := a.call(t, "create_refund", map[string]any{"charge_id": "ch_1", "amount": 500, "Idempotency-Key": "refund-1"})
 	if res.IsError {
 		t.Fatalf("result = %s", text(res))
@@ -236,10 +244,10 @@ func TestInvalidArgumentsAreRecordedAsNotSent(t *testing.T) {
 
 func TestNoResponseIsRecordedAsUnknown(t *testing.T) {
 	a := startAudited(t, demo, auditOpts{})
-	a.api = func(w http.ResponseWriter, _ *http.Request) {
+	a.setAPI(func(w http.ResponseWriter, _ *http.Request) {
 		conn, _, _ := w.(http.Hijacker).Hijack()
 		_ = conn.Close() // the request arrived; no response is sent
-	}
+	})
 	res := a.call(t, "create_refund", map[string]any{"charge_id": "ch_1", "Idempotency-Key": "refund-1"})
 	if !res.IsError || !strings.Contains(text(res), "result is unknown") {
 		t.Fatalf("result = %s", text(res))
@@ -252,10 +260,10 @@ func TestNoResponseIsRecordedAsUnknown(t *testing.T) {
 
 func TestErrorResponseIsStillCompleted(t *testing.T) {
 	a := startAudited(t, demo, auditOpts{})
-	a.api = func(w http.ResponseWriter, _ *http.Request) {
+	a.setAPI(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		_, _ = io.WriteString(w, "refund exceeds the charge")
-	}
+	})
 	a.call(t, "create_refund", map[string]any{"charge_id": "ch_1", "Idempotency-Key": "refund-1"})
 	out := a.records(t)[1]
 	if out.Result != "completed" || out.Response.Status != 409 || out.Response.BodyText != "refund exceeds the charge" || out.Response.Body != nil {
@@ -360,7 +368,7 @@ func TestSensitiveValuesNeverAppear(t *testing.T) {
 	for name, respond := range responses {
 		t.Run(name, func(t *testing.T) {
 			a := startAudited(t, &policy.Policy{Allow: []string{"*"}}, auditOpts{spec: "testdata/cards.openapi.yaml"})
-			a.api = respond
+			a.setAPI(respond)
 			a.call(t, "verify_card", args)
 
 			// The API must have received the real values...
@@ -415,5 +423,79 @@ func TestSensitiveValuesNeverAppear(t *testing.T) {
 func TestMarkerMatchesUpstream(t *testing.T) {
 	if audit.Marker != upstream.Redacted {
 		t.Errorf("audit.Marker %q != upstream.Redacted %q", audit.Marker, upstream.Redacted)
+	}
+}
+
+func noResponse(w http.ResponseWriter, _ *http.Request) {
+	conn, _, _ := w.(http.Hijacker).Hijack()
+	_ = conn.Close()
+}
+
+// An agent that gets "result unknown" must not be able to refund twice by
+// trying again with a fresh key.
+func TestUnresolvedCallBlocksTheSameActionUnderANewKey(t *testing.T) {
+	a := startAudited(t, demo, auditOpts{})
+	ok := func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"id":"re_1","amount":500}`) }
+	a.setAPI(noResponse)
+	refund := func(key string, amount int) *mcp.CallToolResult {
+		return a.call(t, "create_refund", map[string]any{"charge_id": "ch_1", "amount": amount, "Idempotency-Key": key})
+	}
+	if res := refund("refund-1", 500); !strings.Contains(text(res), "result is unknown") {
+		t.Fatalf("first call: %s", text(res))
+	}
+	a.setAPI(ok)
+
+	// Same action, new key: refused, and written down.
+	res := refund("refund-2", 500)
+	if text(res) != UnresolvedMessage("create_refund", "refund-1") || a.hits() != 1 {
+		t.Fatalf("new key: %s (upstream hits %d)", text(res), a.hits())
+	}
+	recs := a.records(t)
+	if last := recs[len(recs)-1]; last.Type != "denied" || last.Rule != "unresolved call: record 1" || last.Request != nil {
+		t.Errorf("record = %+v", last)
+	}
+	// A different refund is not held up, nor is a read.
+	if res := refund("refund-3", 300); res.IsError {
+		t.Errorf("a different amount was refused: %s", text(res))
+	}
+	if res := a.call(t, "list_charges", nil); res.IsError {
+		t.Errorf("a read was refused: %s", text(res))
+	}
+
+	// The same key is the safe retry. Once the API accepts it, the first
+	// attempt is settled and the action is free again.
+	if res := refund("refund-1", 500); res.IsError {
+		t.Fatalf("retry with the same key: %s", text(res))
+	}
+	recs = a.records(t)
+	last := recs[len(recs)-1]
+	if last.Type != "recovered" || last.IntentSeq != 1 || last.Result != "applied" || last.CallID != recs[0].CallID {
+		t.Errorf("record = %+v", last)
+	}
+	if res := refund("refund-4", 500); res.IsError {
+		t.Errorf("after settling, a new key was still refused: %s", text(res))
+	}
+
+	f, _ := os.Open(a.path)
+	defer func() { _ = f.Close() }()
+	if rep, err := audit.Verify(f, nil); err != nil || !rep.OK() || len(rep.Unknown) != 0 {
+		t.Errorf("verify: %+v, %v", rep, err)
+	}
+}
+
+// Calls left unknown by an earlier run block the same way.
+func TestUnresolvedCallsFromTheLogBlock(t *testing.T) {
+	old := audit.Record{
+		Seq: 7, Type: audit.TypeIntent, CallID: "old-call", Tool: "create_refund",
+		Arguments: json.RawMessage(`{"Idempotency-Key":"refund-old","amount":500,"charge_id":"ch_1"}`),
+		Request:   &audit.Request{Method: "POST", URL: "http://x/charges/ch_1/refunds", IdempotencyKey: "refund-old"},
+	}
+	a := startAudited(t, demo, auditOpts{unresolved: []audit.Record{old}})
+	res := a.call(t, "create_refund", map[string]any{"amount": 500, "charge_id": "ch_1", "Idempotency-Key": "refund-new"})
+	if text(res) != UnresolvedMessage("create_refund", "refund-old") || a.hits() != 0 {
+		t.Errorf("result = %s (upstream hits %d)", text(res), a.hits())
+	}
+	if res := a.call(t, "create_refund", map[string]any{"amount": 500, "charge_id": "ch_2", "Idempotency-Key": "refund-new"}); res.IsError {
+		t.Errorf("a refund on another charge was refused: %s", text(res))
 	}
 }

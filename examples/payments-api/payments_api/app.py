@@ -144,6 +144,8 @@ charges = APIRouter(tags=["charges"])
     status_code=201,
     response_model=Charge,
     responses={402: {"description": "The charge failed (test customers only)."}},
+    # writgate finds an interrupted call's result through this operation.
+    openapi_extra={"x-writgate-lookup": "list_charges"},
 )
 async def create_charge(
     body: ChargeCreate,
@@ -238,6 +240,7 @@ refunds = APIRouter(tags=["refunds"])
         **NOT_FOUND,
         409: {"description": "The charge can't be refunded by that amount."},
     },
+    openapi_extra={"x-writgate-lookup": "list_refunds"},
 )
 async def create_refund(
     charge_id: ChargeID,
