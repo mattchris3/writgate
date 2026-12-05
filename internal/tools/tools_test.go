@@ -389,6 +389,40 @@ func TestSensitiveFields(t *testing.T) {
 	}
 }
 
+// The demo API's own spec, the file writgate is pointed at in the README
+// and the end-to-end test, must keep mapping to these six tools.
+func TestDemoSpecMapsToSixTools(t *testing.T) {
+	doc, err := openapi.LoadFile("../../examples/payments-api/openapi.json", openapi.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, warnings, err := Build(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("warnings: %v", warnings)
+	}
+	var got []string
+	for _, tl := range built {
+		group := "destructive"
+		if tl.ReadOnly() {
+			group = "readonly"
+		}
+		if tl.ReadOnly() == tl.Destructive() {
+			group = "neither or both"
+		}
+		got = append(got, tl.Name()+" "+group)
+	}
+	want := []string{
+		"create_charge destructive", "list_charges readonly", "get_charge readonly",
+		"create_refund destructive", "list_refunds readonly", "cancel_refund destructive",
+	}
+	if strings.Join(got, ", ") != strings.Join(want, ", ") {
+		t.Errorf("tools = %v\nwant    %v", got, want)
+	}
+}
+
 func TestLookup(t *testing.T) {
 	doc, err := openapi.LoadFile("../../examples/payments-api/openapi.json", openapi.Options{})
 	if err != nil {

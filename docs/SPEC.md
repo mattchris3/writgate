@@ -106,7 +106,7 @@ A FastAPI (async) app with PostgreSQL and Redis, built separately (P1.12).
   4. writgate is killed mid-refund, and the refund is recovered on restart.
 - **Tests:**
   - Unit tests for mapping, policy, redaction (the "never appears" test), the chain with checkpoints and verify, and recovery.
-  - One end-to-end test against the real payments API (Docker Compose: API + Postgres + Redis), in GitHub Actions with a linter.
+  - One end-to-end test against the real payments API (Docker Compose: API + Postgres + Redis), in GitHub Actions with a linter. It is `e2e/`, behind the build tag `e2e`, and runs the built binary through the demo story over stdio and one call over HTTP.
   - No coverage-percentage target.
 - **Docs** (in the repo: README + `docs/`):
   - A 60-second quickstart and the demo GIF.
