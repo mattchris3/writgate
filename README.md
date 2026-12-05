@@ -67,6 +67,28 @@ claude mcp add payments \
 
 The upstream API key is read only from `WRITGATE_UPSTREAM_API_KEY`. It is never a flag and never comes from the agent. Logs go to stderr, because stdout is the MCP channel. Add `-v` to log each tool's policy decision.
 
+### Serve it over HTTP
+
+For an agent that isn't on the same machine, serve over Streamable HTTP:
+
+```sh
+export WRITGATE_UPSTREAM_API_KEY=sk_test_local
+export WRITGATE_HTTP_KEY=$(openssl rand -hex 24)
+
+writgate serve --transport http --listen 127.0.0.1:8080 \
+  --spec ./examples/payments-api/openapi.json --upstream http://localhost:8000
+
+claude mcp add --transport http payments http://127.0.0.1:8080/mcp \
+  --header "Authorization: Bearer $WRITGATE_HTTP_KEY"
+```
+
+- The endpoint is `/mcp`. Every request must carry the key in `WRITGATE_HTTP_KEY` as a bearer token, or it gets a 401. The key is at least 16 characters and, like the upstream key, is read only from the environment.
+- A request a browser sends from another site is refused with a 403, so a web page can't reach a writgate on your machine.
+- It is stateless: each request stands alone and gets a JSON response, so several instances can sit behind a load balancer. Each instance needs its own audit log file.
+- `/healthz` answers 200 without a key.
+- writgate speaks plain HTTP. To listen beyond localhost, put TLS in front of it.
+- On Ctrl-C or SIGTERM, calls in flight get 30 seconds to finish, so their outcomes are recorded.
+
 ### Audit log
 
 Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `--audit-log` to put it elsewhere.

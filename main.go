@@ -17,15 +17,12 @@ Usage:
   writgate <command> [flags]
 
 Commands:
-  serve          Serve an OpenAPI spec as MCP tools over stdio
+  serve          Serve an OpenAPI spec as MCP tools, over stdio or HTTP
   tools <spec>   List the MCP tools an OpenAPI spec turns into
   audit verify   Check the audit log's hash chain and checkpoints
   audit recover  Settle calls whose result is unknown
   version        Print the writgate version
   help           Show this help
-
-Planned for v0.1 (see docs/SPEC.md):
-  serve --transport http
 `
 
 func main() {
