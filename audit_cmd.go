@@ -204,7 +204,11 @@ func printReport(w io.Writer, logPath, cpPath string, hasCheckpoints bool, rep *
 		}
 		fmt.Fprintf(w, "checkpoints: %s, %d read from %s, the newest matching one covers record %d\n", state, rep.Checkpoints, cpPath, rep.Checkpointed)
 		if after := uint64(rep.Records) - min(rep.Checkpointed, uint64(rep.Records)); after > 0 && rep.OK() {
-			fmt.Fprintf(w, "             the last %d records have no checkpoint yet; removing them from the end would not be noticed\n", after)
+			if after == 1 {
+				fmt.Fprintln(w, "             the last record has no checkpoint yet; removing it from the end would not be noticed")
+			} else {
+				fmt.Fprintf(w, "             the last %d records have no checkpoint yet; removing them from the end would not be noticed\n", after)
+			}
 		}
 	}
 	if rep.CutOff {
