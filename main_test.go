@@ -2,14 +2,21 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mattchris3/writgate/internal/audit"
 )
@@ -31,11 +38,12 @@ func TestRun(t *testing.T) {
 		{name: "tools without a spec", args: []string{"tools"}, wantCode: 2, wantStderr: "Usage: writgate tools"},
 		{name: "tools with a missing spec", args: []string{"tools", "nope.yaml"}, wantCode: 1, wantStderr: "read spec"},
 		{name: "serve without flags", args: []string{"serve"}, wantCode: 2, wantStderr: "Usage: WRITGATE_UPSTREAM_API_KEY"},
-		{name: "serve http not yet", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--transport", "http"}, wantCode: 2, wantStderr: "not available yet"},
+		{name: "serve http without a key", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--transport", "http"}, wantCode: 2, wantStderr: "at least 16 characters in WRITGATE_HTTP_KEY"},
+		{name: "serve with an unknown transport", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--transport", "sse"}, wantCode: 2, wantStderr: `unknown transport "sse"`},
 		{name: "serve with a missing policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "nope.yaml"}, wantCode: 1, wantStderr: "read policy"},
 		{name: "serve with a bad policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "internal/policy/testdata/typo.yaml"}, wantCode: 1, wantStderr: `unknown key "alow"`},
 		{name: "serve with a missing spec", args: []string{"serve", "--spec", "nope.json", "--upstream", "http://localhost:1"}, wantCode: 1, wantStderr: "read spec"},
-		{name: "serve with the audit log on stdout", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "-"}, wantCode: 2, wantStderr: "can't be used with the stdio transport"},
+		{name: "serve with the audit log on stdout", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "-"}, wantCode: 2, wantStderr: "can't be used with serve"},
 		{name: "serve with an audit log that can't be opened", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "no-such-dir/audit.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
 		{name: "serve with a file that isn't an audit log", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "LICENSE"}, wantCode: 1, wantStderr: "not a writgate audit record"},
 		{name: "audit without a subcommand", args: []string{"audit"}, wantCode: 2, wantStderr: "Usage: writgate audit verify"},
@@ -179,5 +187,62 @@ func TestAuditRecoverCommand(t *testing.T) {
 	stdout.Reset()
 	if code := run([]string{"audit", "verify", logPath}, &stdout, &stderr); code != 0 || strings.Contains(stdout.String(), "result unknown") {
 		t.Errorf("verify after recover: exit code = %d\n%s", code, stdout.String())
+	}
+}
+
+// lockedBuffer is a bytes.Buffer two goroutines can share.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func TestServeHTTPStopsCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "writgate", Version: "test"}, nil)
+		done <- serveHTTP(ctx, srv, "127.0.0.1:0", "http-key-0123456789", slog.New(slog.DiscardHandler), &stderr)
+	}()
+
+	addr := regexp.MustCompile(`http://[0-9.:]+`)
+	var base string
+	for i := 0; base == "" && i < 200; i++ {
+		time.Sleep(10 * time.Millisecond)
+		base = addr.FindString(stderr.String())
+	}
+	if base == "" {
+		t.Fatalf("no address announced: %q", stderr.String())
+	}
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("healthz = %d", resp.StatusCode)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serveHTTP = %v, want nil after a signal", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveHTTP did not stop")
 	}
 }
