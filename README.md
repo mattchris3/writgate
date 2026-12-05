@@ -6,7 +6,7 @@ writgate turns an OpenAPI spec into safe [MCP](https://modelcontextprotocol.io) 
 
 It's built for teams that own an API, such as a fintech exposing a payments API, and want agents like Claude to use it without handing over the keys to everything.
 
-> **Status:** pre-release. v0.1 is being built. See the [v0.1 spec](docs/SPEC.md).
+![How writgate works: point at your OpenAPI spec, set a policy, every call is written down, verify and recover](docs/hero.svg)
 
 ## How it works
 
@@ -17,26 +17,78 @@ It's built for teams that own an API, such as a fintech exposing a payments API,
 | **03 · Every call is written down** | An *intent* record before the request, an *outcome* record after. No record, no action. Secrets are masked. |
 | **04 · Verify & recover** | `writgate audit verify` checks the hash chain and checkpoints. `writgate audit recover` settles interrupted calls by Idempotency-Key. |
 
+A call goes through in this order. Nothing reaches the API before its record is on disk.
+
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant W as writgate
+    participant L as Audit log
+    participant P as Your API
+    A->>W: tools/call create_refund
+    W->>W: check the policy
+    W->>L: intent (fsync)
+    W->>P: POST /charges/ch_1/refunds
+    P-->>W: 201 Created
+    W->>L: outcome
+    W-->>A: result
+    Note over W,L: If denied, one denied record is written and nothing is sent
+    Note over W,P: If no reply comes, the result is unknown until recovery asks the API
+```
+
+## Demo
+
+![Terminal recording: an agent refunds a duplicate charge and is refused a new one; a refund interrupted by a crash is recovered; a hand-edited log is caught](docs/demo.gif)
+
+Three scenes against the mock payments API in `examples/payments-api`:
+
+1. The agent sees four of the API's six tools, refunds the duplicate charge, and is refused when it tries to create one.
+2. writgate is killed after the API made a refund but before the reply arrived. `audit verify` lists the call as unknown, and `audit recover` finds it by its Idempotency-Key.
+3. One number in the log is edited by hand, and `audit verify` names the records.
+
+The agent in the recording is a scripted stand-in (`examples/demo/agent`), so it plays the same way every time; `sh examples/demo/record.sh` records it again. [docs/DEMO.md](docs/DEMO.md) is the same story with Claude Code as the agent.
+
 ## Quickstart
 
-Coming with v0.1:
+Sixty seconds, with Docker and [Claude Code](https://claude.com/claude-code). It starts a mock payments API, charges a customer twice by mistake, and gives Claude a writgate that may look things up and refund, nothing else.
 
 ```sh
 go install github.com/mattchris3/writgate@latest
 
-export WRITGATE_UPSTREAM_API_KEY=sk_test_...
+git clone https://github.com/mattchris3/writgate && cd writgate/examples/payments-api
+docker compose up -d --build --wait
+sh scripts/seed_demo.sh
+
+claude mcp add payments \
+  -e WRITGATE_UPSTREAM_API_KEY=sk_test_local \
+  -- writgate serve --spec "$PWD/openapi.json" --upstream http://localhost:8000 \
+     --policy "$PWD/writgate.yaml" --audit-log "$PWD/demo.audit.jsonl"
+```
+
+Start `claude` and ask: *"Customer cus_42 says they were charged twice for order 1002. Find the duplicate and refund it."* Then check what it did:
+
+```sh
+writgate audit verify demo.audit.jsonl
+```
+
+[docs/DEMO.md](docs/DEMO.md) carries on from here: the agent is refused a charge, a hand-edited log is caught, and a refund interrupted by a crash is recovered.
+
+## Use it with your API
+
+```sh
+export WRITGATE_UPSTREAM_API_KEY=sk_live_...
 writgate serve --spec ./openapi.json --upstream https://api.example.com --policy writgate.yaml
 ```
 
 ```yaml
 # writgate.yaml
 allow: [readonly, create_refund]
-deny:  [cancel_refund]
+deny:  [cancel_*]
 ```
 
-### See what a spec turns into
+writgate needs an OpenAPI 3.0 or 3.1 spec and nothing else from the API. Two optional marks in the spec improve the log: `x-writgate-sensitive: true` keeps a field's value out of it, and `x-writgate-lookup` names the read-only operation recovery uses to find a write by its Idempotency-Key.
 
-This works today:
+### See what a spec turns into
 
 ```sh
 $ writgate tools ./openapi.json
@@ -54,11 +106,9 @@ The last column shows the policy groups each tool falls in. Add `--json` for the
 
 ### Serve it to Claude Code
 
-This also works today, over stdio:
+Over stdio, Claude Code starts writgate itself:
 
 ```sh
-go install github.com/mattchris3/writgate@latest
-
 claude mcp add payments \
   -e WRITGATE_UPSTREAM_API_KEY=sk_test_local \
   -- writgate serve --spec ./examples/payments-api/openapi.json --upstream http://localhost:8000 \
@@ -161,6 +211,12 @@ deny:  [cancel_*]
 - A denied tool is left out of `tools/list`. Calling it anyway returns "Denied by writgate policy: <tool> is not allowed" and sends nothing to the API.
 - A mistake in the file (an unknown key such as `alow:`, a missing `allow` list, a rule with a space) stops writgate at startup.
 
+## Threat model
+
+writgate assumes the agent is not trusted: it can be wrong, be misled by what it reads, and retry when unsure. It limits which operations the agent can call, keeps the API key away from it, records every call before it happens, and makes later edits to that record detectable.
+
+It does not judge a call's arguments (no refund cap yet), and the audit log is tamper-evident, not tamper-proof: someone who can rewrite the log and every copy of its checkpoints leaves no trace. [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) lists each threat, its defence and the limits.
+
 ## Development
 
 Requires Go 1.26 or later.
@@ -173,6 +229,8 @@ make e2e    # needs Docker: writgate against the real payments API
 ```
 
 `make e2e` starts the payments API with Postgres and Redis, then runs the built binary through the demo story: an agent refunds a duplicate charge, a forced call is denied, `audit verify` passes and then catches a hand-edited line, and a refund interrupted by a crash is recovered on restart. CI runs it on every pull request.
+
+The design decisions are in the [v0.1 spec](docs/SPEC.md).
 
 ## Licence
 
