@@ -319,17 +319,28 @@ func arguments(red *audit.Redactor, raw []byte) []byte {
 }
 
 // clientName is the MCP client as it introduced itself, e.g.
-// "claude-code/2.1.0". It is a label, not a verified identity.
+// "claude-code/2.1.0". It is a label, not a verified identity. Over
+// stateless HTTP a call arrives without that introduction, so the
+// User-Agent header stands in.
 func clientName(req *mcp.CallToolRequest) string {
-	if req.Session == nil || req.Session.InitializeParams() == nil || req.Session.InitializeParams().ClientInfo == nil {
-		return "unknown"
+	if req.Session != nil && req.Session.InitializeParams() != nil && req.Session.InitializeParams().ClientInfo != nil {
+		if info := req.Session.InitializeParams().ClientInfo; info.Name != "" {
+			if info.Version == "" {
+				return info.Name
+			}
+			return info.Name + "/" + info.Version
+		}
 	}
-	info := req.Session.InitializeParams().ClientInfo
-	if info.Version == "" {
-		return info.Name
+	if req.Extra != nil {
+		if ua := req.Extra.Header.Get("User-Agent"); ua != "" {
+			return ua[:min(len(ua), maxClientName)]
+		}
 	}
-	return info.Name + "/" + info.Version
+	return "unknown"
 }
+
+// maxClientName caps a User-Agent used as the client label.
+const maxClientName = 100
 
 func refusal(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}

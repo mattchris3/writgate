@@ -28,6 +28,7 @@ const apiKey = "sk_test_upstream_key"
 // audited is a writgate server with an audit log, in front of a fake API.
 type audited struct {
 	session *mcp.ClientSession
+	srv     *mcp.Server
 	path    string // the audit log file
 	api     func(w http.ResponseWriter, r *http.Request)
 	mu      sync.Mutex
@@ -91,6 +92,7 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.srv = srv
 	ctx := context.Background()
 	st, ct := mcp.NewInMemoryTransports()
 	if _, err := srv.Connect(ctx, st, nil); err != nil {
