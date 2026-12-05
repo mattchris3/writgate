@@ -169,7 +169,10 @@ Requires Go 1.26 or later.
 make test   # go test -race ./...
 make lint   # golangci-lint run
 make build  # ./writgate
+make e2e    # needs Docker: writgate against the real payments API
 ```
+
+`make e2e` starts the payments API with Postgres and Redis, then runs the built binary through the demo story: an agent refunds a duplicate charge, a forced call is denied, `audit verify` passes and then catches a hand-edited line, and a refund interrupted by a crash is recovered on restart. CI runs it on every pull request.
 
 ## Licence
 
