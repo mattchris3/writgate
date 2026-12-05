@@ -34,6 +34,23 @@ jobs:
         with:
           version: v2.15.0
 
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Start the payments API, Postgres and Redis
+        working-directory: examples/payments-api
+        run: docker compose up -d --build --wait
+      - name: Run writgate against the real API
+        run: go test -tags e2e -count=1 -v ./e2e
+      - name: Stack logs
+        if: failure()
+        working-directory: examples/payments-api
+        run: docker compose logs --no-color
+
   payments-api:
     runs-on: ubuntu-latest
     defaults:
