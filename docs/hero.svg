@@ -1,62 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
 <title id="t">How writgate works</title>
-<desc id="d">Four steps: point at your OpenAPI spec, set a policy, every call is written down, verify and recover.</desc>
-<rect width="1200" height="500" rx="18" fill="#163847"/>
-<text x="36" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="26" font-weight="700" fill="#eaf2f5">writgate</text>
-<text x="1164" y="54" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" fill="#9fbcc8">No agent action without a writ.</text>
-<rect x="36" y="92" width="268" height="372" rx="12" fill="#1c4558" stroke="#2d6078"/>
-<text x="56" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="30" font-weight="700" fill="#62d6c5">01</text>
-<text x="56" y="180" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">Point at your</text>
-<text x="56" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">OpenAPI spec</text>
-<rect x="50" y="230" width="240" height="150" rx="8" fill="#0d2530"/>
-<text x="62" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#62d6c5">$ </tspan><tspan fill="#eaf2f5">writgate tools api.json</tspan></text>
-<text x="62" y="286" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#eaf2f5">list_charges   </tspan><tspan fill="#62d6c5">readonly</tspan></text>
-<text x="62" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#eaf2f5">get_charge     </tspan><tspan fill="#62d6c5">readonly</tspan></text>
-<text x="62" y="334" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#eaf2f5">create_refund  </tspan><tspan fill="#f3bd6a">destructive</tspan></text>
-<text x="62" y="358" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#eaf2f5">cancel_refund  </tspan><tspan fill="#f3bd6a">destructive</tspan></text>
-<rect x="56" y="410" width="209" height="30" rx="15" fill="none" stroke="#62d6c5"/>
-<circle cx="72" cy="425" r="4" fill="#62d6c5"/>
-<text x="84" y="430" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" fill="#62d6c5">one operation, one tool</text>
-<path d="M310 149 l5 5 l-5 5" fill="none" stroke="#6f93a1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="322" y="92" width="268" height="372" rx="12" fill="#1c4558" stroke="#2d6078"/>
-<text x="342" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="30" font-weight="700" fill="#62d6c5">02</text>
-<text x="342" y="180" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">Set a</text>
-<text x="342" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">policy</text>
-<rect x="336" y="230" width="240" height="150" rx="8" fill="#0d2530"/>
-<text x="348" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#6f93a1"># writgate.yaml</tspan></text>
-<text x="348" y="286" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#62d6c5">allow:</tspan></text>
-<text x="348" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#eaf2f5">  - readonly</tspan></text>
-<text x="348" y="334" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#eaf2f5">  - create_refund</tspan></text>
-<text x="348" y="358" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#f3bd6a">deny:  </tspan><tspan fill="#eaf2f5">[cancel_*]</tspan></text>
-<rect x="342" y="410" width="163" height="30" rx="15" fill="none" stroke="#62d6c5"/>
-<circle cx="358" cy="425" r="4" fill="#62d6c5"/>
-<text x="370" y="430" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" fill="#62d6c5">policy: deny wins</text>
-<path d="M596 149 l5 5 l-5 5" fill="none" stroke="#6f93a1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="609" y="92" width="268" height="372" rx="12" fill="#1c4558" stroke="#2d6078"/>
-<text x="629" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="30" font-weight="700" fill="#62d6c5">03</text>
-<text x="629" y="180" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">Every call is</text>
-<text x="629" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">written down</text>
-<rect x="623" y="230" width="240" height="150" rx="8" fill="#0d2530"/>
-<text x="635" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#6f93a1">1 </tspan><tspan fill="#62d6c5">intent   </tspan><tspan fill="#eaf2f5">create_refund</tspan></text>
-<text x="635" y="286" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#6f93a1">2 </tspan><tspan fill="#62d6c5">outcome  </tspan><tspan fill="#eaf2f5">201 completed</tspan></text>
-<text x="635" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#6f93a1">3 </tspan><tspan fill="#f3bd6a">denied   </tspan><tspan fill="#eaf2f5">cancel_refund</tspan></text>
-<text x="635" y="334" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#eaf2f5"></tspan></text>
-<text x="635" y="358" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#6f93a1">prev: </tspan><tspan fill="#9fbcc8">sha256:083f9c…</tspan></text>
-<rect x="629" y="410" width="186" height="30" rx="15" fill="none" stroke="#62d6c5"/>
-<circle cx="645" cy="425" r="4" fill="#62d6c5"/>
-<text x="657" y="430" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" fill="#62d6c5">no record, no action</text>
-<path d="M882 149 l5 5 l-5 5" fill="none" stroke="#6f93a1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-<rect x="896" y="92" width="268" height="372" rx="12" fill="#1c4558" stroke="#2d6078"/>
-<text x="916" y="142" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="30" font-weight="700" fill="#62d6c5">04</text>
-<text x="916" y="180" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">Verify</text>
-<text x="916" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="600" fill="#eaf2f5">&amp; recover</text>
-<rect x="910" y="230" width="240" height="150" rx="8" fill="#0d2530"/>
-<text x="922" y="262" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#62d6c5">$ </tspan><tspan fill="#eaf2f5">writgate audit verify</tspan></text>
-<text x="922" y="286" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9fbcc8">chain:       </tspan><tspan fill="#62d6c5">ok</tspan></text>
-<text x="922" y="310" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9fbcc8">checkpoints: </tspan><tspan fill="#62d6c5">ok</tspan></text>
-<text x="922" y="334" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#62d6c5">$ </tspan><tspan fill="#eaf2f5">writgate audit recover</tspan></text>
-<text x="922" y="358" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" xml:space="preserve"><tspan fill="#9fbcc8">create_refund  </tspan><tspan fill="#62d6c5">applied</tspan></text>
-<rect x="916" y="410" width="140" height="30" rx="15" fill="none" stroke="#62d6c5"/>
-<circle cx="932" cy="425" r="4" fill="#62d6c5"/>
-<text x="944" y="430" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12.5" fill="#62d6c5">chain verified</text>
+<desc id="d">An AI agent asks writgate for an action. writgate checks the policy, writes the call to the audit log, and only then sends it to your API.</desc>
+<rect width="1200" height="440" rx="8" fill="#f5f2ea"/>
+
+<text x="150" y="150" text-anchor="middle" font-size="30" font-weight="700" fill="#14313d">AI agent</text>
+<text x="150" y="184" text-anchor="middle" font-size="18" fill="#56707b">asks to refund a charge</text>
+
+<path d="M290 142 H398" stroke="#0b7a6c" stroke-width="3" stroke-linecap="round"/>
+<path d="M388 132 L400 142 L388 152" fill="none" stroke="#0b7a6c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+<rect x="420" y="56" width="360" height="172" rx="8" fill="#14313d"/>
+<text x="452" y="106" font-size="30" font-weight="700" fill="#f5f2ea">writgate</text>
+<text x="452" y="146" font-size="18" fill="#f5f2ea">Checks the policy</text>
+<text x="452" y="174" font-size="18" fill="#f5f2ea">Writes the call down</text>
+<text x="452" y="202" font-size="18" fill="#f5f2ea">Then sends it</text>
+
+<path d="M802 142 H910" stroke="#0b7a6c" stroke-width="3" stroke-linecap="round"/>
+<path d="M900 132 L912 142 L900 152" fill="none" stroke="#0b7a6c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+<text x="1050" y="150" text-anchor="middle" font-size="30" font-weight="700" fill="#14313d">Your API</text>
+<text x="1050" y="184" text-anchor="middle" font-size="18" fill="#56707b">never gives the agent its key</text>
+
+<path d="M600 244 V308" stroke="#0b7a6c" stroke-width="3" stroke-linecap="round"/>
+<path d="M590 298 L600 310 L610 298" fill="none" stroke="#0b7a6c" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+<text x="600" y="356" text-anchor="middle" font-size="30" font-weight="700" fill="#14313d">Audit log</text>
+<text x="600" y="390" text-anchor="middle" font-size="18" fill="#56707b">on disk before the request, and any later edit is caught</text>
 </svg>

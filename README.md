@@ -6,16 +6,14 @@ writgate turns an OpenAPI spec into safe [MCP](https://modelcontextprotocol.io) 
 
 It's built for teams that own an API, such as a fintech exposing a payments API, and want agents like Claude to use it without handing over the keys to everything.
 
-![How writgate works: point at your OpenAPI spec, set a policy, every call is written down, verify and recover](docs/hero.svg)
+![An AI agent asks writgate for an action. writgate checks the policy, writes the call to the audit log, then sends it to your API](docs/hero.svg)
 
 ## How it works
 
-| | |
-|---|---|
-| **01 · Point at your OpenAPI spec** | Each operation becomes one MCP tool, with a typed input schema. Writes are marked destructive. |
-| **02 · Set a policy** | Allow or deny tools by name. Deny by default, and deny always wins. Denied tools are hidden from the agent. |
-| **03 · Every call is written down** | An *intent* record before the request, an *outcome* record after. No record, no action. Secrets are masked. |
-| **04 · Verify & recover** | `writgate audit verify` checks the hash chain and checkpoints. `writgate audit recover` settles interrupted calls by Idempotency-Key. |
+- **Point it at your OpenAPI spec.** Each operation becomes one MCP tool with a typed input schema. Writes are marked destructive.
+- **Set a policy.** Allow or deny tools by name. Deny is the default and deny always wins. Denied tools are hidden from the agent.
+- **Every call is written down.** An intent record goes to disk before the request and an outcome record after it. No record, no action. Secrets are masked.
+- **Verify and recover.** `writgate audit verify` checks the hash chain and checkpoints. `writgate audit recover` settles interrupted calls by Idempotency-Key.
 
 A call goes through in this order. Nothing reaches the API before its record is on disk.
 
@@ -47,6 +45,16 @@ Three scenes against the mock payments API in `examples/payments-api`:
 3. One number in the log is edited by hand, and `audit verify` names the records.
 
 The agent in the recording is a scripted stand-in (`examples/demo/agent`), so it plays the same way every time; `sh examples/demo/record.sh` records it again. [docs/DEMO.md](docs/DEMO.md) is the same story with Claude Code as the agent.
+
+### Try it in a browser
+
+With Docker, one command starts the mock API and a page where each button runs the real writgate: change the policy, refund a charge, kill writgate mid-call and recover, edit the log and watch it get caught.
+
+```sh
+docker compose -f examples/console/compose.yaml up --build
+```
+
+Then open <http://localhost:8090>.
 
 ## Quickstart
 
