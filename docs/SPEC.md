@@ -110,7 +110,7 @@ A FastAPI (async) app with PostgreSQL and Redis, built separately (P1.12).
   - No coverage-percentage target.
 - **Docs** (in the repo: README + `docs/`):
   - A 60-second quickstart and the demo GIF.
-  - An **architecture hero in the meuze.ai style**: numbered 01–04 blocks (Point at your OpenAPI spec → Set a policy → Every call is written down → Verify & recover), dark teal (~#163847), code-style panels, and status chips such as "policy: deny wins" and "chain verified". Mermaid detail diagrams go lower down.
+  - An **architecture hero**: one flat picture of the agent, writgate, your API and the audit log, in plain type with no numbering, chips or bordered cards. Mermaid detail diagrams go lower down.
   - A short threat model. Say "tamper-evident, hash-chained audit log", never "blockchain".
 - **Release:** a `v0.1.0` tag and `go install github.com/mattchris3/writgate@v0.1.0`. Binaries and a Docker image come in week 3.
 - **Target:** 1 Dec 2026, a target rather than a cutoff. It ships when all of the above is true.
