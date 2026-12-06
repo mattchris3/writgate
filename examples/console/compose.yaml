@@ -1,0 +1,21 @@
+# The console, with the mock payments API it runs against.
+#
+#   docker compose -f examples/console/compose.yaml up --build
+#
+# Then open http://localhost:8090. Nothing here is reachable from outside
+# this machine.
+include:
+  - ../payments-api/compose.yaml
+
+services:
+  console:
+    build:
+      context: ../..
+      dockerfile: examples/console/Dockerfile
+    environment:
+      PAYMENTS_API_URL: http://api:8000
+      PAYMENTS_API_KEY: ${PAYMENTS_API_KEY:-sk_test_local}
+    ports: ["127.0.0.1:8090:8090"]
+    depends_on:
+      api:
+        condition: service_healthy
