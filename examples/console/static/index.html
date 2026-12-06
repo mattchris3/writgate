@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>writgate console</title>
+<link rel="stylesheet" href="console.css">
+</head>
+<body>
+<header class="top">
+  <p class="mark">writgate</p>
+  <h1>A gate between an AI agent and your API</h1>
+  <p class="lead">Each part below is one thing writgate does. The buttons run the real program against a mock payments API, so nothing here is a recording.</p>
+  <p><button class="quiet" data-act="reset">Start again with a new customer</button> <span class="note" id="reset-note" aria-live="polite"></span></p>
+</header>
+
+<div class="frame">
+<nav aria-label="Parts">
+  <a href="#tools">Tools</a>
+  <a href="#policy">Policy</a>
+  <a href="#log">Audit log</a>
+  <a href="#chain">Hash chain</a>
+  <a href="#recovery">Recovery</a>
+  <a href="#transports">Transports</a>
+  <a href="#secrets">Secrets</a>
+</nav>
+
+<main>
+<section id="tools">
+  <h2>Your API becomes tools</h2>
+  <p>writgate reads the API's own description and offers each operation to the agent as one tool. Nothing is written by hand.</p>
+  <div class="mapping heads"><h3>What the API describes</h3><h3>What the agent is offered</h3></div>
+  <ul class="plain" id="mapping"></ul>
+</section>
+
+<section id="policy">
+  <h2>A policy decides what the agent can see</h2>
+  <p>Anything the policy doesn't allow is hidden from the agent and refused if called anyway. Change a tool and watch the file writgate reads.</p>
+  <div class="pair">
+    <ul class="plain" id="switches"></ul>
+    <div>
+      <h3>writgate.yaml</h3>
+      <pre class="block" id="policy-text"></pre>
+    </div>
+  </div>
+</section>
+
+<section id="log">
+  <h2>Every call is written down before it happens</h2>
+  <p>This customer was charged twice for one order. Let the agent fix it, then ask it for something it isn't allowed to do.</p>
+  <table id="charges"><thead><tr><th>Charge</th><th>Amount</th><th>Refunded</th></tr></thead><tbody></tbody></table>
+  <p class="actions">
+    <button data-act="refund">Refund the duplicate</button>
+    <button class="quiet" data-act="charge">Try to charge the customer</button>
+  </p>
+  <p class="said" id="log-said" aria-live="polite"></p>
+  <h3>The audit log</h3>
+  <p class="note" id="log-empty">Empty. The first call will write an intent, then an outcome.</p>
+  <ol class="plain records" id="records"></ol>
+</section>
+
+<section id="chain">
+  <h2>Edits to the log are caught</h2>
+  <p>Each record carries a fingerprint of the one before it. Change any record and the next one no longer matches.</p>
+  <ol class="plain links" id="links"></ol>
+  <p class="verdict" id="verdict" aria-live="polite"></p>
+  <ul class="plain problems" id="problems"></ul>
+  <p class="actions">
+    <button data-act="tamper">Edit a record by hand</button>
+    <button class="quiet" data-act="restore">Undo the edit</button>
+  </p>
+  <p class="said" id="chain-said" aria-live="polite"></p>
+</section>
+
+<section id="recovery">
+  <h2>A crash can't lose a refund or double it</h2>
+  <p>If writgate dies after the API acted but before the reply arrived, nobody knows whether money moved. writgate finds out by asking, and blocks a second attempt until it knows.</p>
+  <dl class="facts">
+    <div><dt>The API says</dt><dd id="api-says"></dd></div>
+    <div><dt>The log says</dt><dd id="log-says"></dd></div>
+  </dl>
+  <p class="actions">
+    <button data-act="crash">Refund £5.00 and kill writgate mid-call</button>
+  </p>
+  <p class="actions">
+    <button class="quiet" data-act="restart-down">Restart while the API is unreachable</button>
+    <button class="quiet" data-act="retry">Retry under a new key</button>
+    <button data-act="restart-up">Restart and recover</button>
+  </p>
+  <p class="said" id="recovery-said" aria-live="polite"></p>
+</section>
+
+<section id="transports">
+  <h2>Two ways in, one gate</h2>
+  <p>An agent on the same machine starts writgate itself. An agent elsewhere reaches it over HTTP with a key. The policy and the log are the same either way.</p>
+  <p class="actions">
+    <button data-act="stdio">Look up a charge locally</button>
+    <button data-act="http">Look up a charge over HTTP</button>
+  </p>
+  <p class="said" id="transport-said" aria-live="polite"></p>
+</section>
+
+<section id="secrets">
+  <h2>The agent never holds the API key</h2>
+  <p>writgate adds the key to each request itself. The agent can't read it, and it is never written down.</p>
+  <dl class="facts">
+    <div><dt>Requests the API received with the key</dt><dd id="secret-api"></dd></div>
+    <div><dt>Times the key appears in the audit log</dt><dd id="secret-log"></dd></div>
+    <div><dt>Tools that ask the agent for a key</dt><dd id="secret-tools"></dd></div>
+  </dl>
+</section>
+</main>
+</div>
+
+<footer>
+  <p>The source and the full story are at <a href="https://github.com/mattchris3/writgate">github.com/mattchris3/writgate</a>.</p>
+</footer>
+<script src="console.js"></script>
+</body>
+</html>
