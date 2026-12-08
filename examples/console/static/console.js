@@ -22,12 +22,17 @@ function keyed(list, items, key, make, update) {
     if (!node) {
       node = make(item);
       node.dataset.key = k;
-      if (list.dataset.drawn) node.classList.add('enter');
+      if (list.dataset.drawn) {
+        node.classList.add('enter');
+        node.addEventListener('animationend', () => node.classList.remove('enter'), { once: true });
+      }
     }
     update(node, item);
     wanted.push(node);
   }
-  list.replaceChildren(...wanted);
+  // Putting a row back where it already is would replay its animation.
+  const same = wanted.length === list.children.length && wanted.every((n, i) => n === list.children[i]);
+  if (!same) list.replaceChildren(...wanted);
   list.dataset.drawn = '1';
 }
 
@@ -61,18 +66,137 @@ async function post(path, body) {
   return out.result;
 }
 
-// What each record says, in a few plain words.
-function summary(r) {
+const short = (hash) => (hash ? hash.slice(7, 15) : '');
+const pretty = (raw) => { try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw; } };
+
+// What each record says, as a headline and a line of explanation.
+function story(r) {
+  const amount = r.arguments && r.arguments.amount ? ` for ${money(r.arguments.amount)}` : '';
   switch (r.type) {
-    case 'intent': return `${r.tool}, about to be sent (${r.rule})`;
-    case 'denied': return `${r.tool}, refused (${r.rule})`;
-    case 'recovered': return `${r.tool}, settled as ${r.result.replace('_', ' ')}`;
+    case 'intent': return [`The agent called ${r.tool}${amount}`, `Allowed by the rule "${r.rule}". Written before anything was sent`];
+    case 'denied': return [`The agent called ${r.tool}${amount}`, `Refused: ${r.rule}. Nothing was sent`];
+    case 'recovered':
+      if (r.result === 'applied') return [`writgate asked the API about ${r.tool}`, `It happened: ${r.error}`];
+      if (r.result === 'not_applied') return [`writgate asked the API about ${r.tool}`, `It did not happen: ${r.error}`];
+      return [`writgate tried to ask the API about ${r.tool}`, `Still unknown: ${r.error}`];
     case 'outcome':
-      if (r.result === 'completed') return `${r.tool}, the API answered ${r.response ? r.response.status : ''}`;
-      if (r.result === 'not_sent') return `${r.tool}, not sent`;
-      return `${r.tool}, no answer came back`;
-    default: return r.tool || '';
+      if (r.result === 'completed') return [`The API answered ${r.response ? r.response.status : ''}`, `${r.tool} went through`];
+      if (r.result === 'not_sent') return [`${r.tool} was not sent`, r.error || ''];
+      return ['No answer came back', `Whether ${r.tool} happened is unknown`];
+    default: return [r.tool || 'A line that is not a record', ''];
   }
+}
+
+// The side panel: the same records told two ways.
+function showTab(name) {
+  for (const t of ['story', 'chain']) {
+    $('tab-' + t).setAttribute('aria-selected', String(t === name));
+    $('pane-' + t).hidden = t !== name;
+  }
+}
+for (const t of ['story', 'chain']) $('tab-' + t).addEventListener('click', () => showTab(t));
+
+function openRecord(seq) {
+  showTab('chain');
+  const li = [...$('pane-chain').children].find((n) => n.dataset.key === String(seq));
+  if (!li) return;
+  li.querySelector('.detail').hidden = false;
+  li.querySelector('.cell').setAttribute('aria-expanded', 'true');
+  $('panel').scrollTop = li.offsetTop - 60;
+}
+
+function light(li, on) {
+  li.classList.toggle('lit', on);
+  if (li.previousElementSibling) li.previousElementSibling.classList.toggle('src', on);
+}
+
+function drawPanel(s, records) {
+  const grew = records.length > Number($('panel').dataset.count || 0);
+  $('panel').dataset.count = records.length;
+  $('panel-empty').hidden = records.length > 0;
+
+  keyed($('pane-story'), records, (r) => r.seq, (r) => {
+    const jump = el('button', null, `Record ${r.seq}`);
+    jump.addEventListener('click', () => openRecord(r.seq));
+    return el('li', null, el('time'), el('span', { className: 'what' }), el('span', { className: 'why' }), jump);
+  }, (li, r) => {
+    const [what, why] = story(r);
+    const edited = s.tampered === r.seq;
+    li.className = [r.type, r.result === 'unknown' ? 'unknown' : '', edited ? 'edited' : '', li.classList.contains('enter') ? 'enter' : ''].join(' ').trim();
+    li.querySelector('time').textContent = (r.time || '').slice(11, 19);
+    li.querySelector('.what').textContent = what;
+    li.querySelector('.why').textContent = edited ? `${why}. This record was edited by hand` : why;
+  });
+
+  keyed($('pane-chain'), records, (r) => r.seq, (r) => {
+    const detail = el('div', { className: 'detail', hidden: true });
+    const cell = el('button', { className: 'cell' });
+    cell.setAttribute('aria-expanded', 'false');
+    cell.addEventListener('click', () => {
+      detail.hidden = !detail.hidden;
+      cell.setAttribute('aria-expanded', String(!detail.hidden));
+    });
+    const li = el('li', null, el('span', { className: 'joint' }), cell, detail);
+    for (const [on, off] of [['mouseenter', 'mouseleave'], ['focusin', 'focusout']]) {
+      li.addEventListener(on, () => light(li, true));
+      li.addEventListener(off, () => light(li, false));
+    }
+    return li;
+  }, (li, r) => {
+    const next = records[r.seq];
+    li.classList.toggle('broken', !r.link_ok);
+    li.classList.toggle('breaks', Boolean(next) && !next.link_ok);
+    li.classList.toggle('edited', s.tampered === r.seq);
+    li.querySelector('.joint').hidden = r.seq === 1;
+    li.querySelector('.cell').replaceChildren(
+      el('span', { className: 'n' }, `Record ${r.seq}`), el('span', { className: 'kind' }, r.type),
+      el('span', { className: 'fp' }, ...(r.seq === 1
+        ? ['The first record, so it carries nothing. Its fingerprint is ', el('code', { className: 'own' }, short(r.hash))]
+        : ['Carries ', el('code', { className: 'prev' }, short(r.prev) || 'nothing'), ' and its own fingerprint is ', el('code', { className: 'own' }, short(r.hash))])));
+    const rows = [];
+    if (r.seq > 1) {
+      rows.push(el('dt', null, `The fingerprint it carries, which should be record ${r.seq - 1}'s`), el('dd', null, r.prev || 'none'),
+        el('dt', null, `Does it match record ${r.seq - 1} as the file stands?`),
+        el('dd', { className: 'plainly' + (r.link_ok ? '' : ' bad') }, r.link_ok ? 'Yes' : `No. Record ${r.seq - 1} has changed since this was written`));
+    }
+    rows.push(el('dt', null, next ? `Its own fingerprint, which record ${r.seq + 1} carries` : 'Its own fingerprint, which the next record will carry'), el('dd', null, r.hash));
+    li.querySelector('.detail').replaceChildren(el('dl', null, ...rows), el('pre', { className: 'block' }, pretty(r.raw)));
+  });
+
+  if (grew && $('panel').dataset.drawn) $('panel').scrollTop = $('panel').scrollHeight;
+  $('panel').dataset.drawn = '1';
+}
+
+// The crash scene's evidence: what writgate did on starting, and what the
+// API holds when asked directly.
+function drawEvidence(s, records) {
+  const ev = s.recovery;
+  $('evidence').hidden = !ev;
+  if (!ev) return;
+  const intent = records.find((r) => r.type === 'intent' && r.request && r.request.idempotency_key === ev.key);
+  const settled = intent && records.filter((r) => r.type === 'recovered' && r.intent_seq === intent.seq).pop();
+  const held = ev.held || [];
+  const rows = [
+    ['The interrupted refund', intent ? `Record ${intent.seq}, sent under the key ${ev.key}` : `Sent under the key ${ev.key}`, ''],
+    ['What the API holds under that key, asked directly', held.length === 0 ? 'Nothing'
+      : held.map((h) => `${h.id} for ${money(h.amount)}`).join(', '), held.length > 1 ? 'bad' : ''],
+  ];
+  if (ev.restarted) {
+    rows.push(['What writgate sent the API on starting', (ev.asked || []).length === 0 ? 'Nothing got through' : ev.asked.join(', '), ''],
+      ['Requests among those that could move money', String(ev.writes), ev.writes === 0 ? 'good' : 'bad']);
+  }
+  if (settled) {
+    const agrees = (settled.result === 'applied') === (held.length > 0);
+    rows.push([`What the log now says, in record ${settled.seq}`, `${settled.result.replace('_', ' ')}: ${settled.error}`, settled.result === 'unknown' ? 'bad' : ''],
+      ['Do the log and the API agree?', settled.result === 'unknown' ? 'Not yet known' : agrees ? 'Yes' : 'No', agrees && settled.result !== 'unknown' ? 'good' : 'bad']);
+  }
+  keyed($('evidence-facts'), rows, (row) => row[0], () => el('div', null, el('dt'), el('dd')), (div, [label, value, tone]) => {
+    div.firstChild.textContent = label;
+    setText(div.lastChild, value);
+    div.lastChild.classList.toggle('good', tone === 'good');
+    div.lastChild.classList.toggle('bad', tone === 'bad');
+  });
+  setText($('verify-out'), ev.verify);
 }
 
 function draw(s) {
@@ -106,31 +230,8 @@ function draw(s) {
   });
 
   const records = s.records || [];
-  $('log-empty').hidden = records.length > 0;
-  keyed($('records'), records, (r) => r.seq, (r) => {
-    const raw = el('pre', { className: 'block raw', hidden: true });
-    const more = el('button', { className: 'quiet' }, 'Show');
-    more.addEventListener('click', () => {
-      raw.hidden = !raw.hidden;
-      more.textContent = raw.hidden ? 'Show' : 'Hide';
-    });
-    return el('li', null, el('span', { className: 'seq' }, String(r.seq)),
-      el('span', { className: 'kind' }), el('span', { className: 'what' }), more, raw);
-  }, (li, r) => {
-    const unknown = r.type === 'outcome' && r.result === 'unknown';
-    li.className = [r.type, unknown ? 'unknown' : '', s.tampered === r.seq ? 'edited' : '', li.classList.contains('enter') ? 'enter' : ''].join(' ').trim();
-    li.querySelector('.kind').textContent = r.type;
-    li.querySelector('.what').textContent = summary(r) + (s.tampered === r.seq ? ' (edited by hand)' : '');
-    li.querySelector('.raw').textContent = JSON.stringify(JSON.parse(r.raw), null, 2);
-  });
-
-  keyed($('links'), records, (r) => r.seq, () => el('li', null,
-    el('span', { className: 'joint' }), el('span', { className: 'cell' })), (li, r) => {
-    li.classList.toggle('broken', !r.link_ok);
-    li.classList.toggle('edited', s.tampered === r.seq);
-    li.querySelector('.joint').hidden = r.seq === 1;
-    li.querySelector('.cell').replaceChildren(`Record ${r.seq}`, el('small', null, r.hash.slice(7, 15)));
-  });
+  drawPanel(s, records);
+  drawEvidence(s, records);
   const v = s.verify;
   const verdict = $('verdict');
   verdict.classList.toggle('bad', !v.ok);
@@ -206,6 +307,7 @@ const actions = {
     say('reset-note', 'A new customer, charged twice');
   }],
   refund: ['log-said', async () => {
+    showTab('story');
     const pair = state.charges.filter((c) => c.amount === 1250);
     const target = pair.find((c) => c.amount_refunded === 0);
     if (pair.some((c) => c.amount_refunded > 0) || !target) {
@@ -216,42 +318,50 @@ const actions = {
     showResult('log-said', result, () => `The agent refunded ${money(1250)}. Two records were written: the intent, then the outcome`);
   }],
   charge: ['log-said', async () => {
+    showTab('story');
     const result = await post('call', { tool: 'create_charge', args: { customer_id: state.customer, amount: 1000, 'Idempotency-Key': key('charge') } });
     showResult('log-said', result, () => 'The policy allows create_charge now, so the customer was charged £10.00');
   }],
   tamper: ['chain-said', async () => {
-    const records = state.records;
-    const target = records.find((r) => /"amount":(?!1[,}])\d+/.test(r.raw) && r.seq < records.length) || records[0];
-    await post('tamper', { seq: target.seq });
-    say('chain-said', `Record ${target.seq} was changed in the file. Record ${target.seq + 1} still carries the old fingerprint`, 'bad');
+    const note = await post('tamper', {});
+    openRecord(note.seq);
+    say('chain-said', `Record ${note.seq} was changed in the file: ${note.what}. Record ${note.seq + 1} still carries the old fingerprint`, 'bad');
   }],
   restore: ['chain-said', async () => {
+    const seq = state.tampered;
     await post('restore');
+    openRecord(seq);
     say('chain-said', 'The record is back as it was written', 'good');
   }],
   crash: ['recovery-said', async () => {
+    showTab('story');
     const big = state.charges.find((c) => c.amount === 4000);
     await post('crash', { args: { charge_id: big.id, amount: 500, 'Idempotency-Key': key('goodwill') } });
     say('recovery-said', 'writgate was killed. The API made the refund, and the log only has the intent', 'bad');
   }],
   'restart-down': ['recovery-said', async () => {
+    showTab('story');
     await post('restart', { reachable: false });
     say('recovery-said', "writgate is back, but it couldn't reach the API to ask. The refund stays unknown", 'bad');
   }],
   retry: ['recovery-said', async () => {
+    showTab('story');
     const args = { ...state.pending.args, 'Idempotency-Key': key('retry') };
     const result = await post('call', { tool: 'create_refund', args });
     showResult('recovery-said', result, () => 'The retry went through');
   }],
   'restart-up': ['recovery-said', async () => {
+    showTab('story');
     await post('restart', { reachable: true });
     say('recovery-said', 'On starting, writgate asked the API for a refund with that Idempotency-Key and found it. Nothing was sent twice', 'good');
   }],
   stdio: ['transport-said', async () => {
+    showTab('story');
     const result = await post('call', { tool: 'get_charge', args: { charge_id: state.charges[0].id } });
     showResult('transport-said', result, () => 'Answered over stdio, and written to the same log');
   }],
   http: ['transport-said', async () => {
+    showTab('story');
     const result = await post('call', { tool: 'get_charge', transport: 'http', args: { charge_id: state.charges[0].id } });
     showResult('transport-said', result, () => `Answered over HTTP with the key. The same request without the key got ${result.unauthorized}`);
   }],

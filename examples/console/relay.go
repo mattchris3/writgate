@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -24,6 +25,7 @@ type relay struct {
 	release  chan struct{} // closed to let held replies go
 	sawKey   bool
 	requests int
+	log      []string // every request writgate sent, as "METHOD /path"
 }
 
 func newRelay(api, key string) (*relay, error) {
@@ -57,6 +59,7 @@ func newRelay(api, key string) (*relay, error) {
 			r.mu.Lock()
 			down := r.down
 			r.requests++
+			r.log = append(r.log, req.Method+" "+req.URL.RequestURI())
 			if strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ") == r.key {
 				r.sawKey = true
 			}
@@ -95,7 +98,24 @@ func (r *relay) reset() {
 func (r *relay) forget() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sawKey, r.requests = false, 0
+	r.sawKey, r.requests, r.log = false, 0, nil
+}
+
+// mark returns a place in the list of requests, for since.
+func (r *relay) mark() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.log)
+}
+
+// since lists the requests writgate has sent after a mark.
+func (r *relay) since(mark int) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if mark > len(r.log) {
+		return nil
+	}
+	return slices.Clone(r.log[mark:])
 }
 
 func (r *relay) setDown(down bool) {

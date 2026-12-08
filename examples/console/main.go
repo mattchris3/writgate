@@ -62,7 +62,7 @@ func run() error {
 	mux.HandleFunc("POST /api/call", c.handle(func(r *request) (any, error) { return c.call(r.Tool, r.Args, r.Transport) }))
 	mux.HandleFunc("POST /api/crash", c.handle(func(r *request) (any, error) { return nil, c.crash(r.Args) }))
 	mux.HandleFunc("POST /api/restart", c.handle(func(r *request) (any, error) { return nil, c.restart(r.Reachable) }))
-	mux.HandleFunc("POST /api/tamper", c.handle(func(r *request) (any, error) { return nil, c.tamper(r.Seq) }))
+	mux.HandleFunc("POST /api/tamper", c.handle(func(r *request) (any, error) { return c.tamper(r.Seq) }))
 	mux.HandleFunc("POST /api/restore", c.handle(func(*request) (any, error) { return nil, c.restore() }))
 
 	// The console acts on whatever asks, so a page on another site must

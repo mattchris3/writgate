@@ -11,7 +11,7 @@
   <p class="mark">writgate</p>
   <h1>A gate between an AI agent and your API</h1>
   <p class="lead">Each part below is one thing writgate does. The buttons run the real program against a mock payments API, so nothing here is a recording.</p>
-  <p><button class="quiet" data-act="reset">Start again with a new customer</button> <span class="note" id="reset-note" aria-live="polite"></span></p>
+  <p><button id="tour-start">Watch the tour</button> <button class="quiet" data-act="reset">Start again with a new customer</button> <span class="note" id="reset-note" aria-live="polite"></span></p>
 </header>
 
 <div class="frame">
@@ -54,15 +54,11 @@
     <button class="quiet" data-act="charge">Try to charge the customer</button>
   </p>
   <p class="said" id="log-said" aria-live="polite"></p>
-  <h3>The audit log</h3>
-  <p class="note" id="log-empty">Empty. The first call will write an intent, then an outcome.</p>
-  <ol class="plain records" id="records"></ol>
 </section>
 
 <section id="chain">
   <h2>Edits to the log are caught</h2>
-  <p>Each record carries a fingerprint of the one before it. Change any record and the next one no longer matches.</p>
-  <ol class="plain links" id="links"></ol>
+  <p>Each record carries a fingerprint of the one before it. Change any record and the next one no longer matches. The Records tab shows each link.</p>
   <p class="verdict" id="verdict" aria-live="polite"></p>
   <ul class="plain problems" id="problems"></ul>
   <p class="actions">
@@ -88,6 +84,12 @@
     <button data-act="restart-up">Restart and recover</button>
   </p>
   <p class="said" id="recovery-said" aria-live="polite"></p>
+  <div id="evidence" hidden>
+    <h3>Evidence</h3>
+    <dl class="facts" id="evidence-facts"></dl>
+    <h3>What writgate's own check of the log prints</h3>
+    <pre class="block" id="verify-out"></pre>
+  </div>
 </section>
 
 <section id="transports">
@@ -110,11 +112,22 @@
   </dl>
 </section>
 </main>
+
+<aside id="panel" aria-label="The audit log">
+  <div class="tabs" role="tablist">
+    <button role="tab" id="tab-story" aria-controls="pane-story" aria-selected="true">Audit log</button>
+    <button role="tab" id="tab-chain" aria-controls="pane-chain" aria-selected="false">Records</button>
+  </div>
+  <p class="note" id="panel-empty">Nothing yet. The first call writes an intent, then an outcome.</p>
+  <ol class="plain story" id="pane-story" role="tabpanel" aria-labelledby="tab-story"></ol>
+  <ol class="plain chain" id="pane-chain" role="tabpanel" aria-labelledby="tab-chain" hidden></ol>
+</aside>
 </div>
 
 <footer>
   <p>The source and the full story are at <a href="https://github.com/mattchris3/writgate">github.com/mattchris3/writgate</a>.</p>
 </footer>
 <script src="console.js"></script>
+<script src="tour.js"></script>
 </body>
 </html>
