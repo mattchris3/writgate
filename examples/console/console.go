@@ -3,15 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +51,9 @@ type console struct {
 
 	pending  *pendingCall // the refund a crash interrupted
 	tampered *edit        // the hand edit to the log, if any
+
+	restarted bool     // writgate has been started again since the crash
+	asked     []string // what it sent the API while starting
 }
 
 type pendingCall struct {
@@ -57,7 +62,8 @@ type pendingCall struct {
 }
 
 type edit struct {
-	Seq      int `json:"seq"`
+	Seq      int    `json:"seq"`
+	What     string `json:"what"` // the change, in words
 	original string
 }
 
@@ -102,6 +108,7 @@ func (c *console) reset() error {
 		return err
 	}
 	c.dir, c.pending, c.tampered = dir, nil, nil
+	c.restarted, c.asked = false, nil
 	c.allow, c.deny = []string{policy.GroupReadOnly, "create_refund"}, nil
 	if err := c.writePolicy(); err != nil {
 		return err
@@ -122,7 +129,7 @@ func (c *console) reset() error {
 
 func token(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	_, _ = crand.Read(b)
 	return hex.EncodeToString(b)
 }
 
@@ -341,6 +348,7 @@ func (c *console) crash(args map[string]any) error {
 	c.cs, c.cmd = nil, nil
 	c.relay.reset()
 	c.pending = &pendingCall{Tool: "create_refund", Args: args}
+	c.restarted, c.asked = false, nil
 	return nil
 }
 
@@ -349,34 +357,52 @@ func (c *console) crash(args map[string]any) error {
 func (c *console) restart(reachable bool) error {
 	c.stop()
 	c.relay.setDown(!reachable)
+	mark := c.relay.mark()
 	_, err := c.session()
+	c.restarted, c.asked = true, c.relay.since(mark)
 	return err
 }
 
-var amountField = regexp.MustCompile(`"amount":\d+`)
+var amountField = regexp.MustCompile(`"amount":(\d+)`)
+
+func pounds(minor int) string { return fmt.Sprintf("£%d.%02d", minor/100, minor%100) }
 
 // tamper edits one record of the audit log in place, as someone with access
-// to the file could: the first amount in it becomes 1.
-func (c *console) tamper(seq int) error {
+// to the file could. With seq 0 it picks a record at random, leaving out the
+// last one: nothing follows the last record yet, so only the next checkpoint
+// would show an edit to it.
+func (c *console) tamper(seq int) (*edit, error) {
 	if c.tampered != nil {
-		return errors.New("the log is already edited")
+		return nil, errors.New("the log is already edited")
 	}
 	c.stop()
 	lines, err := c.logLines()
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if seq == 0 && len(lines) > 0 {
+		seq = 1 + rand.IntN(max(len(lines)-1, 1))
 	}
 	if seq < 1 || seq > len(lines) {
-		return fmt.Errorf("no record %d", seq)
+		return nil, fmt.Errorf("no record %d", seq)
 	}
 	old := lines[seq-1]
-	edited := amountField.ReplaceAllString(old, `"amount":1`)
-	if edited == old {
-		edited = strings.Replace(old, `"tool":"`, `"tool":"x_`, 1)
+	e := &edit{Seq: seq, original: old}
+	if m := amountField.FindStringSubmatchIndex(old); m != nil {
+		var was int
+		_, _ = fmt.Sscan(old[m[2]:m[3]], &was)
+		now := 1
+		if was == 1 {
+			now = 2
+		}
+		lines[seq-1] = old[:m[2]] + fmt.Sprint(now) + old[m[3]:]
+		e.What = fmt.Sprintf("an amount of %s now reads %s", pounds(was), pounds(now))
+	} else {
+		lines[seq-1] = strings.Replace(old, `"tool":"`, `"tool":"x_`, 1)
+		e.What = "the tool's name now starts with x_"
 	}
-	lines[seq-1] = edited
-	c.tampered = &edit{Seq: seq, original: old}
-	return c.writeLog(lines)
+	c.tampered = e
+	return e, c.writeLog(lines)
 }
 
 // restore puts the edited record back.
@@ -463,21 +489,22 @@ type toolView struct {
 }
 
 type recordView struct {
-	Seq      int             `json:"seq"`
-	Time     string          `json:"time"`
-	Type     string          `json:"type"`
-	Tool     string          `json:"tool"`
-	Client   string          `json:"client,omitempty"`
-	Rule     string          `json:"rule,omitempty"`
-	Result   string          `json:"result,omitempty"`
-	Error    string          `json:"error,omitempty"`
-	Args     json.RawMessage `json:"arguments,omitempty"`
-	Request  *requestView    `json:"request,omitempty"`
-	Response *responseView   `json:"response,omitempty"`
-	Prev     string          `json:"prev"`
-	Hash     string          `json:"hash"`    // of this line, as the next record must carry it
-	LinkOK   bool            `json:"link_ok"` // prev matches the line before
-	Raw      string          `json:"raw"`
+	Seq       int             `json:"seq"`
+	Time      string          `json:"time"`
+	Type      string          `json:"type"`
+	IntentSeq int             `json:"intent_seq,omitempty"`
+	Tool      string          `json:"tool"`
+	Client    string          `json:"client,omitempty"`
+	Rule      string          `json:"rule,omitempty"`
+	Result    string          `json:"result,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Args      json.RawMessage `json:"arguments,omitempty"`
+	Request   *requestView    `json:"request,omitempty"`
+	Response  *responseView   `json:"response,omitempty"`
+	Prev      string          `json:"prev"`
+	Hash      string          `json:"hash"`    // of this line, as the next record must carry it
+	LinkOK    bool            `json:"link_ok"` // prev matches the line before
+	Raw       string          `json:"raw"`
 }
 
 type requestView struct {
@@ -506,8 +533,43 @@ type stateView struct {
 	Charges    []map[string]any `json:"charges"`
 	Pending    *pendingCall     `json:"pending"`
 	Tampered   int              `json:"tampered"`
+	Recovery   *recoveryView    `json:"recovery"`
 	Reachable  bool             `json:"reachable"`
 	Secrets    secretsView      `json:"secrets"`
+}
+
+// recoveryView is the evidence for the crash scene, gathered without
+// trusting what writgate says about itself.
+type recoveryView struct {
+	Key       string           `json:"key"`       // the interrupted refund's Idempotency-Key
+	Restarted bool             `json:"restarted"` // writgate has started again since the crash
+	Asked     []string         `json:"asked"`     // what it sent the API while starting
+	Writes    int              `json:"writes"`    // how many of those could change anything
+	Held      []map[string]any `json:"held"`      // refunds the API holds under that key, asked directly
+	Verify    string           `json:"verify"`    // what `writgate audit verify` prints for this log
+}
+
+func (c *console) recovery() *recoveryView {
+	key, _ := c.pending.Args["Idempotency-Key"].(string)
+	charge, _ := c.pending.Args["charge_id"].(string)
+	v := &recoveryView{Key: key, Restarted: c.restarted, Asked: []string{}, Held: []map[string]any{}}
+	for _, line := range c.asked {
+		v.Asked = append(v.Asked, line)
+		if !strings.HasPrefix(line, "GET ") {
+			v.Writes++
+		}
+	}
+	if list, err := c.apiCall("GET", "/charges/"+charge+"/refunds?idempotency_key="+url.QueryEscape(key), "", nil); err == nil {
+		data, _ := list["data"].([]any)
+		for _, item := range data {
+			if r, ok := item.(map[string]any); ok {
+				v.Held = append(v.Held, r)
+			}
+		}
+	}
+	out, _ := exec.Command(c.bin, "audit", "verify", c.logPath()).CombinedOutput()
+	v.Verify = strings.ReplaceAll(strings.TrimSpace(string(out)), c.dir+string(filepath.Separator), "")
+	return v
 }
 
 type secretsView struct {
@@ -523,6 +585,9 @@ func (c *console) state() (*stateView, error) {
 	s := &stateView{Customer: c.customer, PolicyText: c.policyText(), Pending: c.pending, Reachable: !c.relay.isDown()}
 	if c.tampered != nil {
 		s.Tampered = c.tampered.Seq
+	}
+	if c.pending != nil {
+		s.Recovery = c.recovery()
 	}
 	for _, t := range c.tools {
 		d := c.decide(t)
