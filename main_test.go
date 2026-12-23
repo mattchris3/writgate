@@ -19,7 +19,22 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mattchris3/writgate/internal/audit"
+	"github.com/mattchris3/writgate/internal/version"
 )
+
+func TestVersionLine(t *testing.T) {
+	v, c, d := version.Version, version.Commit, version.Date
+	t.Cleanup(func() { version.Version, version.Commit, version.Date = v, c, d })
+
+	version.Version, version.Commit, version.Date = "v1.2.3", "", ""
+	if got, want := versionLine(), "v1.2.3"; got != want {
+		t.Errorf("without a commit: got %q, want %q", got, want)
+	}
+	version.Commit, version.Date = "abc123", "2026-12-23T10:00:00Z"
+	if got, want := versionLine(), "v1.2.3 (commit abc123, built 2026-12-23T10:00:00Z)"; got != want {
+		t.Errorf("release build: got %q, want %q", got, want)
+	}
+}
 
 func TestRun(t *testing.T) {
 	tests := []struct {

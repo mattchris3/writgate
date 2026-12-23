@@ -36,7 +36,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "version", "--version", "-v":
-		fmt.Fprintln(stdout, "writgate", resolveVersion())
+		fmt.Fprintln(stdout, "writgate", versionLine())
 		return 0
 	case "serve":
 		return runServe(args[1:], stderr)
@@ -51,6 +51,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "writgate: unknown command %q\n\n%s", args[0], usage)
 		return 2
 	}
+}
+
+// versionLine is the version, with the commit and build date when the build
+// recorded them.
+func versionLine() string {
+	line := resolveVersion()
+	if version.Commit != "" && version.Date != "" {
+		line += fmt.Sprintf(" (commit %s, built %s)", version.Commit, version.Date)
+	}
+	return line
 }
 
 // resolveVersion prefers a version set with -ldflags, then the module
