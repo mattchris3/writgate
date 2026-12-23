@@ -81,6 +81,37 @@ writgate audit verify demo.audit.jsonl
 
 [docs/DEMO.md](docs/DEMO.md) carries on from here: the agent is refused a charge, a hand-edited log is caught, and a refund interrupted by a crash is recovered.
 
+## Install
+
+**Download a binary** for macOS, Linux or Windows from the [latest release](https://github.com/mattchris3/writgate/releases/latest). On an Apple silicon Mac:
+
+```sh
+curl -sSL https://github.com/mattchris3/writgate/releases/latest/download/writgate_darwin_arm64.tar.gz | tar xz writgate
+./writgate version
+```
+
+`checksums.txt` on the release page has the SHA-256 of every file.
+
+**Run with Docker.** The image holds only writgate, with no shell and no root user:
+
+```sh
+docker run --rm ghcr.io/mattchris3/writgate:latest version
+```
+
+To serve from it, mount a folder with your spec and policy, which is also where the audit log goes, and listen on all of the container's interfaces:
+
+```sh
+export WRITGATE_UPSTREAM_API_KEY=sk_live_...
+export WRITGATE_HTTP_KEY=$(openssl rand -hex 32)
+docker run --rm -p 127.0.0.1:8080:8080 --user "$(id -u):$(id -g)" \
+  -e WRITGATE_UPSTREAM_API_KEY -e WRITGATE_HTTP_KEY \
+  -v "$PWD:/data" -w /data ghcr.io/mattchris3/writgate:latest \
+  serve --spec openapi.json --upstream https://api.example.com --policy writgate.yaml \
+  --transport http --listen 0.0.0.0:8080
+```
+
+**With Go:** `go install github.com/mattchris3/writgate@latest`
+
 ## Use it with your API
 
 ```sh

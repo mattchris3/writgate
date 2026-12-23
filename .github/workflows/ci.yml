@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # release.yml runs these jobs before it publishes
 
 permissions:
   contents: read
@@ -33,6 +34,26 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.15.0
+
+  # A practice release: every binary and the image, publishing nothing.
+  release-dry-run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - uses: docker/setup-buildx-action@v4
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: release --snapshot --clean
+      - name: Run the image
+        run: |
+          image=$(docker images ghcr.io/mattchris3/writgate --format '{{.Repository}}:{{.Tag}}' | grep -- '-amd64$' | head -n 1)
+          docker run --rm "$image" version
 
   e2e:
     runs-on: ubuntu-latest
