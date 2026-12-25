@@ -19,6 +19,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mattchris3/writgate/internal/audit"
+	"github.com/mattchris3/writgate/internal/recovery"
 	"github.com/mattchris3/writgate/internal/version"
 )
 
@@ -57,6 +58,10 @@ func TestRun(t *testing.T) {
 		{name: "serve with an unknown transport", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--transport", "sse"}, wantCode: 2, wantStderr: `unknown transport "sse"`},
 		{name: "serve with a missing policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "nope.yaml"}, wantCode: 1, wantStderr: "read policy"},
 		{name: "serve with a bad policy", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "internal/policy/testdata/typo.yaml"}, wantCode: 1, wantStderr: `unknown key "alow"`},
+		{name: "serve with a misspelled deny rule", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--policy", "internal/policy/testdata/no-such-tool.yaml"}, wantCode: 1, wantStderr: `deny rule "cancel_refunds": no tool has that name`},
+		{name: "serve with a negative call limit", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--max-calls", "-1"}, wantCode: 2, wantStderr: "must not be negative"},
+		{name: "serve with a negative timeout", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--timeout", "-2m"}, wantCode: 2, wantStderr: "--timeout must be positive"},
+		{name: "audit recover with a zero timeout", args: []string{"audit", "recover", "--spec", "x", "--upstream", "http://x", "--timeout", "0"}, wantCode: 2, wantStderr: "--timeout must be positive"},
 		{name: "serve with a missing spec", args: []string{"serve", "--spec", "nope.json", "--upstream", "http://localhost:1"}, wantCode: 1, wantStderr: "read spec"},
 		{name: "serve with the audit log on stdout", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "-"}, wantCode: 2, wantStderr: "can't be used with serve"},
 		{name: "serve with an audit log that can't be opened", args: []string{"serve", "--spec", "internal/tools/testdata/payments.openapi.json", "--upstream", "http://localhost:1", "--audit-log", "no-such-dir/audit.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
@@ -185,7 +190,7 @@ func TestAuditRecoverCommand(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	args := []string{"audit", "recover", "--spec", "examples/payments-api/openapi.json", "--upstream", api.URL, logPath}
+	args := []string{"audit", "recover", "--spec", "examples/payments-api/openapi.json", "--upstream", api.URL, "--settle-after", "0", logPath}
 	if code := run(args, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit code = %d\n%s%s", code, stdout.String(), stderr.String())
 	}
@@ -202,6 +207,54 @@ func TestAuditRecoverCommand(t *testing.T) {
 	stdout.Reset()
 	if code := run([]string{"audit", "verify", logPath}, &stdout, &stderr); code != 0 || strings.Contains(stdout.String(), "result unknown") {
 		t.Errorf("verify after recover: exit code = %d\n%s", code, stdout.String())
+	}
+}
+
+// A call recovery can't look up is settled by a person, once.
+func TestAuditSettleCommand(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "writgate.audit.jsonl")
+	log, err := openAudit(logPath, checkpointsPath(logPath), audit.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := log.Append(&audit.Record{Type: audit.TypeIntent, CallID: "call-1", Tool: "send_letter", Arguments: json.RawMessage(`{"to":"ann"}`),
+			Request: &audit.Request{Method: "POST", URL: "http://x/letters"}}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	settle := func(args ...string) (int, string) {
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{"audit", "settle"}, append(args, logPath)...), &stdout, &stderr)
+		return code, stdout.String() + stderr.String()
+	}
+	for _, tt := range []struct {
+		args []string
+		code int
+		want string
+	}{
+		{[]string{"--record", "1", "--result", "applied"}, 2, "Usage:"}, // no note
+		{[]string{"--record", "1", "--result", "maybe", "--note", "x"}, 2, "Usage:"},
+		{[]string{"--record", "3", "--result", "applied", "--note", "x"}, 1, "not a call with an unknown result"},
+		{[]string{"--record", "1", "--result", "applied", "--note", "Ann, on the phone"}, 0, "record 1 settled: applied"},
+		{[]string{"--record", "1", "--result", "not_applied", "--note", "x"}, 1, "not a call with an unknown result"},
+		{[]string{"--record", "2", "--result", "not_applied", "--note", "Ann"}, 0, "record 2 settled: not_applied"},
+	} {
+		if code, out := settle(tt.args...); code != tt.code || !strings.Contains(out, tt.want) {
+			t.Errorf("%v: exit code = %d\n%s", tt.args, code, out)
+		}
+	}
+	var stdout bytes.Buffer
+	if code := run([]string{"audit", "verify", logPath}, &stdout, io.Discard); code != 0 || strings.Contains(stdout.String(), "unknown") {
+		t.Errorf("verify: exit code = %d\n%s", code, stdout.String())
+	}
+	// The agent still hears once that the first letter was sent.
+	found, _, err := recovery.History(logPath)
+	if err != nil || len(found) != 1 || !strings.Contains(found[0].Detail, "Ann, on the phone") {
+		t.Errorf("found = %+v, %v", found, err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,11 +30,75 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 			return runAuditVerify(args[1:], stdout, stderr)
 		case "recover":
 			return runAuditRecover(args[1:], stdout, stderr)
+		case "settle":
+			return runAuditSettle(args[1:], stdout, stderr)
 		}
 	}
 	fmt.Fprint(stderr, "Usage: writgate audit verify [--checkpoints FILE] [LOG]\n"+
-		"       writgate audit recover --spec FILE --upstream URL [LOG]\n")
+		"       writgate audit recover --spec FILE --upstream URL [LOG]\n"+
+		"       writgate audit settle --record N --result applied|not_applied --note TEXT [LOG]\n")
 	return 2
+}
+
+// runAuditSettle implements `writgate audit settle`: a person records what
+// happened to a call recovery can't look up. It only adds a record, and
+// only for a call whose result is unknown. Like recover, it can't run while
+// writgate is serving on the same log.
+func runAuditSettle(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("audit settle", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	seq := fs.Uint64("record", 0, "number of the call's record, as audit verify lists it (required)")
+	result := fs.String("result", "", "what happened: applied or not_applied (required)")
+	note := fs.String("note", "", "who checked it, and how; it is written to the log (required)")
+	cpFlag := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
+	fs.Usage = func() {
+		fmt.Fprintf(stderr, "Usage: writgate audit settle --record N --result applied|not_applied --note TEXT [LOG]\n\nLOG defaults to %s.\n\n", defaultAuditLog)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	*note = strings.TrimSpace(*note)
+	if *seq == 0 || *note == "" || *result != audit.ResultApplied && *result != audit.ResultNotApplied || fs.NArg() > 1 {
+		fs.Usage()
+		return 2
+	}
+	logPath := defaultAuditLog
+	if fs.NArg() == 1 {
+		logPath = fs.Arg(0)
+	}
+	fail := func(err error) int {
+		fmt.Fprintf(stderr, "writgate: %v\n", err)
+		return 1
+	}
+	if _, err := os.Stat(logPath); err != nil {
+		return fail(fmt.Errorf("open audit log: %w", err))
+	}
+	if *cpFlag == "" {
+		*cpFlag = checkpointsPath(logPath)
+	}
+	log, err := openAudit(logPath, *cpFlag, audit.Options{})
+	if err != nil {
+		return fail(err)
+	}
+	pending, err := recovery.Pending(logPath)
+	if err == nil {
+		i := slices.IndexFunc(pending, func(r audit.Record) bool { return r.Seq == *seq })
+		if i < 0 {
+			err = fmt.Errorf("record %d is not a call with an unknown result; audit verify lists those", *seq)
+		} else {
+			_, err = log.Append(&audit.Record{Type: audit.TypeRecovered, CallID: pending[i].CallID, IntentSeq: *seq, Tool: pending[i].Tool,
+				Rule: audit.RulePerson, Result: *result, Error: "settled by a person: " + *note}, true)
+		}
+	}
+	if closeErr := log.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fail(err)
+	}
+	fmt.Fprintf(stdout, "record %d settled: %s\n", *seq, *result)
+	return 0
 }
 
 // runAuditRecover implements `writgate audit recover`: settle the calls
@@ -49,6 +114,7 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 	cpFlag := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
 	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each lookup")
+	settleAfter := fs.Duration("settle-after", recovery.DefaultSettleAfter, "how old a call must be before \"the API has nothing for it\" settles it")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: %s=... writgate audit recover --spec FILE --upstream URL [LOG]\n\nLOG defaults to %s.\n\n", apiKeyEnv, defaultAuditLog)
 		fs.PrintDefaults()
@@ -58,6 +124,10 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 	}
 	if *spec == "" || *up == "" || fs.NArg() > 1 {
 		fs.Usage()
+		return 2
+	}
+	if *timeout <= 0 {
+		fmt.Fprintln(stderr, "writgate: --timeout must be positive")
 		return 2
 	}
 	logPath := defaultAuditLog
@@ -93,8 +163,12 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 
+	wait := *settleAfter
+	if wait <= 0 {
+		wait = -1 // at once; zero would mean the default
+	}
 	count := 0
-	unresolved, err := recoverPending(context.Background(), logPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: []string{key}},
+	unresolved, err := recoverPending(context.Background(), logPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: []string{key}, SettleAfter: wait},
 		func(s recovery.Settled) {
 			count++
 			fmt.Fprintf(stdout, "record %d  %s  %-11s  %s\n", s.Intent.Seq, s.Intent.Tool, s.Result, s.Detail)

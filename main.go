@@ -21,6 +21,7 @@ Commands:
   tools <spec>   List the MCP tools an OpenAPI spec turns into
   audit verify   Check the audit log's hash chain and checkpoints
   audit recover  Settle calls whose result is unknown
+  audit settle   Record what happened to a call recovery can't look up
   version        Print the writgate version
   help           Show this help
 `

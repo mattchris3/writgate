@@ -58,6 +58,12 @@ func Load(data []byte, opts Options) (*v3.Document, error) {
 		BasePath:              opts.BasePath,
 		AllowFileReferences:   opts.BasePath != "",
 		AllowRemoteReferences: opts.AllowRemoteRefs,
+		// Keeps what is written beside a $ref, such as FastAPI's marks and
+		// defaults on a field that is a model of its own.
+		TransformSiblingRefs: true,
+		// A comment with a list of comments is no mistake.
+		IgnoreArrayCircularReferences:       true,
+		IgnorePolymorphicCircularReferences: true,
 	}
 	doc, err := libopenapi.NewDocumentWithConfiguration(data, cfg)
 	if err != nil {
@@ -71,6 +77,10 @@ func Load(data []byte, opts Options) (*v3.Document, error) {
 		return nil, fmt.Errorf("parse spec: not an OpenAPI document")
 	case info.SpecFormat != datamodel.OAS3 && info.SpecFormat != datamodel.OAS31:
 		return nil, fmt.Errorf("%w (got %s)", ErrUnsupportedVersion, info.Version)
+	}
+
+	if err := checkMarks(info.RootNode); err != nil {
+		return nil, fmt.Errorf("marks writgate can't use: %w", err)
 	}
 
 	model, err := doc.BuildV3Model()

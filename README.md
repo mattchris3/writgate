@@ -125,7 +125,7 @@ allow: [readonly, create_refund]
 deny:  [cancel_*]
 ```
 
-writgate needs an OpenAPI 3.0 or 3.1 spec and nothing else from the API. Two optional marks in the spec improve the log: `x-writgate-sensitive: true` keeps a field's value out of it, and `x-writgate-lookup` names the read-only operation recovery uses to find a write by its Idempotency-Key.
+writgate needs an OpenAPI 3.0 or 3.1 spec and nothing else from the API. Three optional marks in the spec help: `x-writgate-sensitive: true` keeps a field's value out of the log, `x-writgate-lookup` names the read-only operation recovery uses to find a write by its Idempotency-Key, and `x-writgate-identity` lists the arguments that make two writes the same action. A mark writgate can't use, because it is misspelled or in the wrong place, stops it at startup.
 
 ### See what a spec turns into
 
@@ -141,7 +141,7 @@ cancel_refund            DELETE  /refunds/{refund_id}               destructive
 6 tools
 ```
 
-The last column shows the policy groups each tool falls in. Add `--json` for the full MCP `tools/list` result, with input and output schemas.
+The last column shows the policy groups each tool falls in. Add `--json` for the full MCP `tools/list` result, with the input schemas.
 
 ### Serve it to Claude Code
 
@@ -173,9 +173,11 @@ claude mcp add --transport http payments http://127.0.0.1:8080/mcp \
 
 - The endpoint is `/mcp`. Every request must carry the key in `WRITGATE_HTTP_KEY` as a bearer token, or it gets a 401. The key is at least 16 characters and, like the upstream key, is read only from the environment.
 - A request a browser sends from another site is refused with a 403, so a web page can't reach a writgate on your machine.
+- At most 600 tool calls a minute are accepted, over stdio too. Change it with `--max-calls`; 0 turns it off.
 - It is stateless: each request stands alone and gets a JSON response, so several instances can sit behind a load balancer. Each instance needs its own audit log file.
 - `/healthz` answers 200 without a key.
 - writgate speaks plain HTTP. To listen beyond localhost, put TLS in front of it.
+- When a client hangs up or cancels, its call is cancelled and the result counts as unknown. Keep `--timeout` (30 seconds) shorter than the client's own, because a client that gives up without saying so isn't noticed.
 - On Ctrl-C or SIGTERM, calls in flight get 30 seconds to finish, so their outcomes are recorded.
 
 ### Audit log
@@ -189,9 +191,10 @@ Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `
 ```
 
 - **Intent, then outcome.** The intent is on disk before the request is sent. If it can't be written, the call is refused. An intent with no outcome means the result is unknown.
-- **`result`** is `completed` (a response came back; see `response.status`), `not_sent` or `unknown`.
+- **`result`** is `completed` (a response came back; see `response.status`), `not_sent` or `unknown`. A write answered with a 5xx or a 408 is `unknown`: a gateway can give up after the API has acted.
+- **Long arguments are cut.** Arguments over 16 KB are logged with the longest ones replaced by their size and hash.
 - **`prev`** is the SHA-256 of the line before, which chains the records together.
-- **Secrets are masked.** Mark a field `format: password` or `x-writgate-sensitive: true` in the spec and its value is written as `"[redacted]"` in arguments, URLs and responses. The upstream API key is never written.
+- **Secrets are masked.** Mark a field `format: password` or `x-writgate-sensitive: true` in the spec, for a request or any response, and its value is written as `"[redacted]"` in arguments, URLs and responses. The upstream API key is never written, and it is removed from results too if the API repeats it.
 
 ### Verify the log
 
@@ -217,7 +220,7 @@ TAMPERED OR DAMAGED, 1 problem(s):
 
 - The **chain** catches a record that was edited, removed, added or moved.
 - **Checkpoints** ("record 5 had this hash at this time") are written to a second file and to stderr every 100 records, after 60 seconds, and at shutdown. They catch a log rewritten with all its hashes recomputed, or cut short. Send the stderr copy somewhere the machine running writgate can't rewrite.
-- It also lists calls whose **result is unknown**: an intent with no outcome.
+- It also lists calls whose **result is unknown**: an intent with no outcome, or an outcome that doesn't say if the call was applied.
 - The exit code is 1 when the log isn't intact, so it can run in a scheduled job.
 
 ### Recover interrupted calls
@@ -233,8 +236,13 @@ record 1  create_refund  applied      the API has re_Ty7VpulJYRYJ8ihUaODX for th
 
 - The spec says where to look: `x-writgate-lookup: list_refunds` on the write operation, naming a read-only operation with an `idempotency_key` query parameter.
 - Recovery only reads. It never sends the write again.
-- Until a call is settled, the same action under a **different** key is refused, so an agent can't refund twice by retrying. A retry with the **same** key goes through.
-- An API with no lookup by key leaves the call `unknown`, for a person to settle.
+- Until a call is settled, the same action under a **different** key is refused, so an agent can't refund twice by retrying. A retry with the **same** key goes through; if the first is old, writgate asks the API about it first, and refuses if it happened. PUT and DELETE can be repeated freely.
+- "The same action" means the same tool and the same required arguments. For the payments API that is any refund on the same charge, whatever its amount or reason. For an API with other required fields, such as a free-text reason, name the ones that count with `x-writgate-identity: [charge_id]`.
+- A refused retry makes writgate ask the API again, so a call is usually settled without a restart. The same goes for two at once: the second is refused until the first is answered.
+- When the first turns out to have happened, retries are told so and refused for a minute. A second call that is really meant goes through after that, with a new key.
+- "Nothing under this key" settles a call only once it is older than the timeout plus a minute, because the API may still be working on it. For `audit recover` that is 90 seconds (`--settle-after`).
+- A call that can't be looked up stays `unknown`, and the same action stays refused, until a person has checked it. Stop writgate and record the answer: `writgate audit settle --record 7 --result applied --note "Ann, seen in the dashboard"` (or `not_applied`).
+- At startup writgate warns about each allowed write it can't fully protect, and says what the spec is missing.
 
 ### Policy
 
@@ -248,7 +256,7 @@ deny:  [cancel_*]
 - **Deny by default.** A tool no `allow` rule matches is denied. With no `--policy`, only `readonly` tools are allowed.
 - **Deny wins** over allow, whatever the order.
 - A denied tool is left out of `tools/list`. Calling it anyway returns "Denied by writgate policy: <tool> is not allowed" and sends nothing to the API.
-- A mistake in the file (an unknown key such as `alow:`, a missing `allow` list, a rule with a space) stops writgate at startup.
+- A mistake in the file (an unknown key such as `alow:`, a missing `allow` list, a rule that matches no tool, a second YAML document) stops writgate at startup.
 
 ## Threat model
 

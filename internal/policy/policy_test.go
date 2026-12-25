@@ -206,3 +206,42 @@ func TestDigestIdentifiesThePolicyFile(t *testing.T) {
 		t.Errorf("Default().Digest = %q", Default().Digest)
 	}
 }
+
+func TestASecondDocumentIsRejected(t *testing.T) {
+	for _, in := range []string{
+		"allow: ['*']\n---\ndeny: ['*']\n",
+		"allow: ['*']\n---\nallow: []\n",
+		"allow: ['*']\n---\n: : bad\n",
+	} {
+		if p, err := Parse([]byte(in)); err == nil || !strings.Contains(err.Error(), "more than one YAML document") {
+			t.Errorf("%q: %+v, %v", in, p, err)
+		}
+	}
+	if _, err := Parse([]byte("---\nallow: ['*']\n")); err != nil {
+		t.Errorf("a single document with a leading --- was refused: %v", err)
+	}
+}
+
+type named string
+
+func (n named) Name() string      { return string(n) }
+func (n named) ReadOnly() bool    { return true }
+func (n named) Destructive() bool { return false }
+
+func TestCheckFindsRulesThatMatchNothing(t *testing.T) {
+	tools := []named{"cancel_refund", "get_charge"}
+	for rules, want := range map[[2]string]string{
+		{"*", "cancel_refund"}:      "",
+		{"get_*", "cancel_*"}:       "",
+		{"readonly", "destructive"}: "",
+		{"*", "cancel_refunds"}:     `deny rule "cancel_refunds"`,
+		{"*", "Cancel_refund"}:      `deny rule "Cancel_refund"`,
+		{"*", "cancle_*"}:           `deny rule "cancle_*"`,
+		{"read_only", "*"}:          `allow rule "read_only"`,
+	} {
+		err := Check(&Policy{Allow: []string{rules[0]}, Deny: []string{rules[1]}}, tools)
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%v: %v, want %q", rules, err, want)
+		}
+	}
+}

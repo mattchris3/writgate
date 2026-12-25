@@ -20,6 +20,7 @@ import (
 	"github.com/mattchris3/writgate/internal/openapi"
 	"github.com/mattchris3/writgate/internal/policy"
 	"github.com/mattchris3/writgate/internal/recovery"
+	"github.com/mattchris3/writgate/internal/secret"
 	"github.com/mattchris3/writgate/internal/server"
 	"github.com/mattchris3/writgate/internal/tools"
 	"github.com/mattchris3/writgate/internal/upstream"
@@ -54,6 +55,7 @@ func runServe(args []string, stderr io.Writer) int {
 	cpInterval := fs.Duration("checkpoint-interval", 60*time.Second, "write a checkpoint this long after a record that has none")
 	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each upstream request")
+	maxCalls := fs.Int("max-calls", 600, "most tool calls a minute, from all clients together; 0 for no limit")
 	verbose := fs.Bool("v", false, "log each tool decision to stderr")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: %s=... writgate serve --spec FILE --upstream URL [flags]\n\n", apiKeyEnv)
@@ -99,6 +101,14 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "writgate: --checkpoint-every and --checkpoint-interval must be positive")
 		return 2
 	}
+	if *timeout <= 0 {
+		fmt.Fprintln(stderr, "writgate: --timeout must be positive")
+		return 2
+	}
+	if *maxCalls < 0 {
+		fmt.Fprintln(stderr, "writgate: --max-calls must not be negative")
+		return 2
+	}
 	opts := audit.Options{
 		Every:    *cpEvery,
 		Interval: *cpInterval,
@@ -110,7 +120,15 @@ func runServe(args []string, stderr io.Writer) int {
 	if *transport == "http" {
 		secrets = append(secrets, httpKey)
 	}
-	srv, log, err := buildServer(*spec, *up, *policyFile, *auditPath, *cpPath, opts, *remote, *timeout, secrets, logger)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// Over HTTP, calls in flight finish after a signal. Over stdio the
+	// session ends at once and nobody would get their results.
+	var cancelled context.Context
+	if *transport == "stdio" {
+		cancelled = ctx
+	}
+	srv, log, err := buildServer(ctx, cancelled, *spec, *up, *policyFile, *auditPath, *cpPath, opts, *remote, *timeout, *maxCalls, secrets, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
@@ -121,8 +139,6 @@ func runServe(args []string, stderr io.Writer) int {
 		}
 	}()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if *transport == "http" {
 		err = serveHTTP(ctx, srv, *listen, httpKey, logger, stderr)
 	} else {
@@ -171,7 +187,7 @@ func serveHTTP(ctx context.Context, srv *mcp.Server, addr, key string, logger *s
 	return nil
 }
 
-func buildServer(spec, up, policyFile, auditPath, cpPath string, opts audit.Options, remoteRefs bool, timeout time.Duration, secrets []string, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
+func buildServer(ctx, cancelled context.Context, spec, up, policyFile, auditPath, cpPath string, opts audit.Options, remoteRefs bool, timeout time.Duration, maxCalls int, secrets []string, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
 	// The policy is read first: a mistake in it should stop the server
 	// before anything else happens.
 	pol := policy.Default()
@@ -185,6 +201,9 @@ func buildServer(spec, up, policyFile, auditPath, cpPath string, opts audit.Opti
 	if key == "" {
 		logger.Warn("no upstream API key set; requests are sent without Authorization", "env", apiKeyEnv)
 	}
+	if key != "" && len(key) < secret.MinLen {
+		logger.Warn("the upstream API key is too short to be removed from results and the audit log if the API repeats it", "shortest", secret.MinLen)
+	}
 	// Values to keep out of the audit log wherever they turn up.
 	secrets = append([]string{key}, secrets...)
 	doc, err := openapi.LoadFile(spec, openapi.Options{AllowRemoteRefs: remoteRefs, Logger: logger})
@@ -197,6 +216,11 @@ func buildServer(spec, up, policyFile, auditPath, cpPath string, opts audit.Opti
 	}
 	for _, w := range warnings {
 		logger.Warn(w)
+	}
+	if policyFile != "" {
+		if err := policy.Check(pol, ts); err != nil {
+			return nil, nil, fmt.Errorf("policy %s: %w", policyFile, err)
+		}
 	}
 	client, err := upstream.New(up, upstream.Options{
 		APIKey:    key,
@@ -214,8 +238,11 @@ func buildServer(spec, up, policyFile, auditPath, cpPath string, opts audit.Opti
 	}
 	logger.Info("audit log open", "path", auditPath, "checkpoints", cpPath)
 
+	// The API can take a call up to the timeout, and a little longer.
+	settleAfter := timeout + time.Minute
+
 	// Settle what an earlier run left unknown before taking new calls.
-	unresolved, err := recoverPending(context.Background(), auditPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: secrets},
+	unresolved, err := recoverPending(ctx, auditPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: secrets, SettleAfter: settleAfter},
 		func(s recovery.Settled) {
 			logger.Warn("recovered a call with an unknown result", "record", s.Intent.Seq, "tool", s.Intent.Tool, "result", s.Result, "detail", s.Detail)
 		})
@@ -223,16 +250,26 @@ func buildServer(spec, up, policyFile, auditPath, cpPath string, opts audit.Opti
 		_ = log.Close()
 		return nil, nil, err
 	}
+	found, spent, err := recovery.History(auditPath)
+	if err != nil {
+		_ = log.Close()
+		return nil, nil, err
+	}
 	srv, err := server.New(server.Config{
-		Name:       "writgate",
-		Version:    resolveVersion(),
-		Tools:      ts,
-		Client:     client,
-		Policy:     pol,
-		Audit:      log,
-		Secrets:    secrets,
-		Unresolved: unresolved,
-		Logger:     logger,
+		Name:           "writgate",
+		Version:        resolveVersion(),
+		Tools:          ts,
+		Client:         client,
+		Policy:         pol,
+		Audit:          log,
+		Secrets:        secrets,
+		Unresolved:     unresolved,
+		Found:          found,
+		Spent:          spent,
+		Stop:           cancelled,
+		SettleAfter:    settleAfter,
+		CallsPerMinute: maxCalls,
+		Logger:         logger,
 	})
 	if err != nil {
 		_ = log.Close()

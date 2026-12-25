@@ -3,10 +3,13 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -81,21 +84,20 @@ func TestPaymentsSpec(t *testing.T) {
 		idempotent  bool
 		props       []string
 		required    []string
-		hasOutput   bool
 	}{
 		{"create_charge", "POST", "/charges", false, true, false,
 			[]string{"Idempotency-Key", "amount", "currency", "customer_id", "description"},
-			[]string{"amount", "customer_id"}, true},
+			[]string{"amount", "customer_id"}},
 		{"list_charges", "GET", "/charges", true, false, false,
-			[]string{"customer_id", "limit", "status"}, nil, true},
+			[]string{"customer_id", "limit", "status"}, nil},
 		{"get_charge", "GET", "/charges/{charge_id}", true, false, false,
-			[]string{"charge_id"}, []string{"charge_id"}, true},
+			[]string{"charge_id"}, []string{"charge_id"}},
 		{"create_refund", "POST", "/charges/{charge_id}/refunds", false, true, false,
-			[]string{"Idempotency-Key", "amount", "charge_id", "reason"}, []string{"charge_id"}, true},
+			[]string{"Idempotency-Key", "amount", "charge_id", "reason"}, []string{"charge_id"}},
 		{"list_refunds", "GET", "/charges/{charge_id}/refunds", true, false, false,
-			[]string{"charge_id"}, []string{"charge_id"}, true},
+			[]string{"charge_id"}, []string{"charge_id"}},
 		{"cancel_refund", "DELETE", "/refunds/{refund_id}", false, true, true,
-			[]string{"refund_id"}, []string{"refund_id"}, false},
+			[]string{"refund_id"}, []string{"refund_id"}},
 	}
 	if len(tools) != len(tests) {
 		t.Fatalf("got %d tools, want %d", len(tools), len(tests))
@@ -125,8 +127,8 @@ func TestPaymentsSpec(t *testing.T) {
 			if in["additionalProperties"] != false {
 				t.Error("additionalProperties should be false")
 			}
-			if (tl.Def.OutputSchema != nil) != tt.hasOutput {
-				t.Errorf("has output schema = %v, want %v", tl.Def.OutputSchema != nil, tt.hasOutput)
+			if tl.Def.OutputSchema != nil {
+				t.Error("an output schema makes clients drop an answer that doesn't fit it")
 			}
 			if !strings.HasSuffix(tl.Def.Description, "("+tt.method+" "+tt.path+")") {
 				t.Errorf("description %q should end with the call", tl.Def.Description)
@@ -189,7 +191,7 @@ func TestEdgeCases(t *testing.T) {
 	})
 
 	t.Run("OpenAPI 3.0 forms become JSON Schema", func(t *testing.T) {
-		out := schemaOf(t, got["fetchNote"].Def.OutputSchema)
+		out := schemaOf(t, got["replace-note"].Def.InputSchema)
 		props := out["properties"].(map[string]any)
 		if _, ok := props["title"]; !ok {
 			t.Error("a field named title must survive title-stripping")
@@ -449,5 +451,366 @@ func TestLookup(t *testing.T) {
 	}
 	if _, _, err := buildYAML(t, "/a", "get", "x-writgate-lookup: get_a"); err == nil || !strings.Contains(err.Error(), `no "idempotency_key" query parameter`) {
 		t.Errorf("lookup without the key parameter: err = %v", err)
+	}
+}
+
+// A secret can be marked in more places than on the property itself.
+func TestSensitiveMarksAreFoundEverywhere(t *testing.T) {
+	doc, err := openapi.Load([]byte(`openapi: 3.0.3
+info: {title: t, version: "1"}
+components:
+  schemas:
+    Secret: {type: string, format: password}
+paths:
+  /x:
+    post:
+      operationId: x
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plain]
+              properties:
+                plain: {type: string, format: password}
+                quoted_mark: {type: string, x-writgate-sensitive: "true"}
+                ref: {$ref: '#/components/schemas/Secret'}
+                all_of: {allOf: [{$ref: '#/components/schemas/Secret'}], description: d}
+                one_of: {oneOf: [{type: string, format: password}, {type: integer}]}
+                any_of: {anyOf: [{type: integer}, {allOf: [{$ref: '#/components/schemas/Secret'}]}]}
+                list: {type: array, items: {type: string, format: password}}
+                map: {type: object, additionalProperties: {type: string, format: password}}
+                nested: {type: object, properties: {inner: {type: string, format: password}, open: {type: string}}}
+                ordinary: {type: string}
+      responses:
+        '200': {description: ok}
+        '400':
+          description: bad
+          content:
+            application/problem+json:
+              schema: {type: object, properties: {recovery_code: {type: string, format: password}}}
+        default:
+          description: other
+          content:
+            application/json:
+              schema: {type: object, properties: {debug_token: {type: string, format: password}}}
+  /token:
+    get:
+      operationId: token
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema: {type: string, format: password}
+`), openapi.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, warnings, err := Build(doc)
+	if err != nil || len(warnings) != 0 {
+		t.Fatal(warnings, err)
+	}
+	var got []string
+	for name := range ts[0].Sensitive {
+		got = append(got, name)
+	}
+	sort.Strings(got)
+	want := "all_of any_of debug_token inner list map one_of plain quoted_mark recovery_code ref"
+	if strings.Join(got, " ") != want {
+		t.Errorf("sensitive = %v\nwant        %s", got, want)
+	}
+	if !ts[1].Sensitive[""] {
+		t.Error("a response that is itself a secret is not marked")
+	}
+	if strings.Join(ts[0].Identity, " ") != "plain" {
+		t.Errorf("identity = %v", ts[0].Identity)
+	}
+}
+
+// A mark counts however YAML lets it be written, and wherever it stands.
+func TestAMarkOnTheWholeBodyOrWithACapital(t *testing.T) {
+	doc, err := openapi.Load([]byte(`openapi: 3.1.0
+info: {title: T, version: "1"}
+paths:
+  /a:
+    post:
+      operationId: whole
+      parameters: [{name: pin, in: query, x-writgate-sensitive: True, schema: {type: string}}]
+      requestBody:
+        content: {application/json: {schema: {type: object, x-writgate-sensitive: true, properties: {number: {type: string}, holder: {type: string}}}}}
+      responses: {"200": {description: ok}}
+`), openapi.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _, err := Build(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"pin", "number", "holder"} {
+		if !ts[0].Sensitive[name] {
+			t.Errorf("%s is not marked: %v", name, ts[0].Sensitive)
+		}
+	}
+}
+
+func TestIdentityMustNameArguments(t *testing.T) {
+	for name, want := range map[string]string{"[amount]": "", "[amuont]": "not an argument", "[Idempotency-Key]": "the key is what differs", "[]": "must be a list", "amount": "must be a list"} {
+		doc, err := openapi.Load([]byte(`openapi: 3.1.0
+info: {title: T, version: "1"}
+paths:
+  /a:
+    post:
+      operationId: pay
+      x-writgate-identity: `+name+`
+      parameters: [{name: Idempotency-Key, in: header, schema: {type: string}}, {name: amount, in: query, schema: {type: integer}}]
+      responses: {"200": {description: ok}}
+`), openapi.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = Build(doc)
+		if (err == nil) != (want == "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", name, err, want)
+		}
+	}
+}
+
+// FastAPI writes a mark or a default on a field that is a model of its own
+// beside the $ref.
+func TestWhatStandsBesideARefCounts(t *testing.T) {
+	for _, version := range []string{"3.0.3", "3.1.0"} {
+		doc, err := openapi.Load([]byte(`openapi: `+version+`
+info: {title: T, version: "1"}
+components:
+  schemas:
+    Card: {type: object, title: Card, description: from the model, required: [number], properties: {number: {type: string}}}
+    Currency: {type: string, enum: [GBP, EUR]}
+    Marked: {type: object, x-writgate-sensitive: true, properties: {pin: {type: string}}}
+    Pay:
+      type: object
+      required: [amount]
+      properties:
+        amount: {type: integer}
+        card: {$ref: "#/components/schemas/Card", x-writgate-sensitive: true, description: the card}
+        code: {$ref: "#/components/schemas/Currency", format: password}
+        inside: {$ref: "#/components/schemas/Marked", x-writgate-sensitive: false}
+        currency: {$ref: "#/components/schemas/Currency", default: GBP}
+        both: {$ref: "#/components/schemas/Currency", enum: [GBP]}
+paths:
+  /pay:
+    post:
+      operationId: pay
+      x-writgate-identity: [amount, currency]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/Pay", description: beside}}}}
+      responses:
+        "200":
+          description: ok
+          content: {application/json: {schema: {type: object, properties: {echo: {$ref: "#/components/schemas/Card", x-writgate-sensitive: true}}}}}
+`), openapi.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts, _, err := Build(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"card", "code", "inside", "echo"} {
+			if !ts[0].Sensitive[name] {
+				t.Errorf("%s: %s is not marked: %v", version, name, ts[0].Sensitive)
+			}
+		}
+		props := schemaOf(t, ts[0].Def.InputSchema)["properties"].(map[string]any)
+		card, _ := props["card"].(map[string]any)
+		if card["description"] != "the card" || card["type"] != "object" || card["allOf"] != nil {
+			t.Errorf("%s: card = %v", version, card)
+		}
+		if both, _ := props["both"].(map[string]any); both["allOf"] == nil {
+			t.Errorf("%s: two limits became one: %v", version, both)
+		}
+		a, b := ts[0].Action([]byte(`{"amount":1}`)), ts[0].Action([]byte(`{"amount":1,"currency":"GBP"}`))
+		if a.String() != b.String() || a.String() == ts[0].Action([]byte(`{"amount":1,"currency":"EUR"}`)).String() {
+			t.Errorf("%s: the default doesn't count: %s, %s", version, a, b)
+		}
+	}
+}
+
+func TestFindKnowsARenamedTool(t *testing.T) {
+	ts := load(t, "payments.openapi.json")
+	for _, tt := range []struct{ name, method, url, want string }{
+		{"create_refund", "POST", "https://api.example/v1/charges/ch_1/refunds", "create_refund"},
+		{"refund", "POST", "https://api.example/v1/charges/ch_1/refunds", "create_refund"},
+		{"refund", "POST", "https://api.example/charges?x=/charges/ch_1/refunds", "create_charge"},
+		{"create_refund", "POST", "https://api.example/elsewhere", "create_refund"},
+		{"create_refund", "POST", "https://api.example/charges", "create_charge"}, // the name now means something else
+		{"refund", "POST", "https://api.example/charges/ch_1", ""},
+		{"refund", "PUT", "https://api.example/charges/ch_1/refunds", ""},
+	} {
+		got := ""
+		if f := Find(ts, tt.name, tt.method, tt.url); f != nil {
+			got = f.Name()
+		}
+		if got != tt.want {
+			t.Errorf("%s %s %s: %q, want %q", tt.name, tt.method, tt.url, got, tt.want)
+		}
+	}
+}
+
+func TestFindPrefersTheLongestPath(t *testing.T) {
+	mk := func(name, path string) *Tool { return &Tool{Def: &mcp.Tool{Name: name}, Method: "POST", Path: path} }
+	for _, ts := range [][]*Tool{
+		{mk("bulk", "/refunds"), mk("one", "/charges/{id}/refunds"), mk("all", "/charges/all/refunds")},
+		{mk("all", "/charges/all/refunds"), mk("one", "/charges/{id}/refunds"), mk("bulk", "/refunds")},
+	} {
+		for url, want := range map[string]string{"http://a/refunds": "bulk", "http://a/v1/charges/ch_1/refunds": "one", "http://a/charges/all/refunds?x=1": "all"} {
+			if got := Find(ts, "gone", "POST", url).Name(); got != want {
+				t.Errorf("%s: %s, want %s", url, got, want)
+			}
+		}
+	}
+}
+
+// The loader leaves some $refs in place: those of a union with a
+// discriminator, and of schemas that refer back to themselves.
+func TestMarksBehindARefTheLoaderKeeps(t *testing.T) {
+	const schemas = `
+    Bank: {type: object, required: [kind], properties: {kind: {type: string}, iban: {type: string, x-writgate-sensitive: true}}}
+    Card: {type: object, required: [kind], properties: {kind: {type: string}, number: {type: string, x-writgate-sensitive: true}}}
+    Method: {oneOf: [{$ref: "#/components/schemas/Bank"}, {$ref: "#/components/schemas/Card"}], discriminator: {propertyName: kind, mapping: {bank: "#/components/schemas/Bank"}}}
+    Employee: {type: object, required: [name], properties: {name: {type: string}, salary: {type: string, x-writgate-sensitive: true}, manager: {$ref: "#/components/schemas/Employee"}, secret: {$ref: "#/components/schemas/Loop"}}}
+    User: {type: object, properties: {tax_id: {type: string, format: password}, orders: {type: array, items: {$ref: "#/components/schemas/Order"}}}}
+    Comment: {type: object, required: [text, replies], properties: {text: {type: string, format: password}, replies: {type: array, items: {$ref: "#/components/schemas/Comment"}}}}
+    Order: {type: object, properties: {user: {$ref: "#/components/schemas/User"}}}
+    Parent: {type: object, properties: {kind: {type: string}}, discriminator: {propertyName: kind, mapping: {bank: "#/components/schemas/Bank"}}}
+    Loop: {type: object, x-writgate-sensitive: true, properties: {next: {$ref: "#/components/schemas/Loop"}}}`
+	ref := func(name string) string { return `{$ref: "#/components/schemas/` + name + `"}` }
+	for _, version := range []string{"3.0.3", "3.1.0"} {
+		for _, tt := range []struct {
+			schema string
+			want   []string
+		}{
+			{ref("Method"), []string{"iban", "number"}},
+			{`{type: object, properties: {method: ` + ref("Method") + `}}`, []string{"iban", "number"}},
+			{`{type: object, properties: {methods: {type: array, items: ` + ref("Method") + `}}}`, []string{"iban", "number"}},
+			{ref("Employee"), []string{"salary", "secret"}},
+			{`{type: object, properties: {data: {type: array, items: ` + ref("Employee") + `}}}`, []string{"salary", "secret"}},
+			{`{type: object, properties: {order: ` + ref("Order") + `}}`, []string{"tax_id"}},
+			{ref("Comment"), []string{"text"}},
+			{`{type: object, properties: {data: {type: array, items: ` + ref("Comment") + `}}}`, []string{"text"}},
+			{ref("Parent"), []string{"iban"}},
+			{`{type: object, properties: {loop: ` + ref("Loop") + `}}`, []string{"loop"}},
+		} {
+			for _, place := range []string{"request", "response"} {
+				content := `content: {application/json: {schema: ` + tt.schema + `}}`
+				body, answer := `requestBody: {required: true, `+content+`}`, `description: ok`
+				if place == "response" {
+					body, answer = "x-none: 1", "description: ok, "+content
+				}
+				doc, err := openapi.Load([]byte("openapi: "+version+"\ninfo: {title: T, version: \"1\"}\ncomponents:\n  schemas:"+schemas+
+					"\npaths:\n  /x:\n    post:\n      operationId: x\n      "+body+"\n      responses: {\"200\": {"+answer+"}}\n"), openapi.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ts, warnings, err := Build(doc)
+				if err != nil || len(ts) != 1 || len(warnings) != 0 {
+					t.Fatalf("%s %s: %v, %v", place, tt.schema, warnings, err)
+				}
+				for _, name := range tt.want {
+					if !ts[0].Sensitive[name] {
+						t.Errorf("%s %s %s: %s is not marked: %v", version, place, tt.schema, name, ts[0].Sensitive)
+					}
+				}
+				if ts[0].Sensitive[""] || ts[0].Sensitive["name"] || ts[0].Sensitive["kind"] {
+					t.Errorf("%s %s: too much is marked: %v", place, tt.schema, ts[0].Sensitive)
+				}
+			}
+		}
+	}
+}
+
+func TestASchemaThatRefersBackToItselfIsChecked(t *testing.T) {
+	doc, err := openapi.Load([]byte(`openapi: 3.1.0
+info: {title: T, version: "1"}
+components:
+  schemas:
+    Node: {type: object, required: [id], properties: {id: {type: integer}, child: {$ref: "#/components/schemas/Node"}}}
+paths:
+  /x:
+    post:
+      operationId: x
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [node], properties: {node: {$ref: "#/components/schemas/Node"}}}}}}
+      responses: {"200": {description: ok}}
+  /gone:
+    post:
+      operationId: gone
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {a: {oneOf: [{$ref: "#/components/schemas/Node"}], discriminator: {propertyName: id}}}}}}}
+      responses: {"200": {description: ok}}
+`), openapi.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _, err := Build(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := func(id any) map[string]any {
+		return map[string]any{"node": map[string]any{"id": 1, "child": map[string]any{"id": 2, "child": map[string]any{"id": id}}}}
+	}
+	if err := ts[0].Input.Validate(node(3)); err != nil {
+		t.Error(err)
+	}
+	if ts[0].Input.Validate(node("three")) == nil {
+		t.Error("a wrong value deep inside was accepted")
+	}
+	if strings.Join(ts[0].Identity, " ") != "node.id" {
+		t.Errorf("identity = %v", ts[0].Identity)
+	}
+}
+
+// Fifty schemas that all refer to each other have more paths through them
+// than there is memory.
+func TestManySchemasThatReferToEachOther(t *testing.T) {
+	var all []string
+	const n = 50
+	for i := range n {
+		var props []string
+		for j := range n {
+			props = append(props, fmt.Sprintf(`p%d: {$ref: "#/components/schemas/S%d"}`, j, j))
+		}
+		all = append(all, fmt.Sprintf("    S%d: {type: object, properties: {k%d: {type: string, format: password}, %s}}", i, i, strings.Join(props, ", ")))
+	}
+	doc, err := openapi.Load([]byte("openapi: 3.1.0\ninfo: {title: T, version: \"1\"}\ncomponents:\n  schemas:\n"+strings.Join(all, "\n")+`
+paths:
+  /x:
+    get:
+      operationId: x
+      responses: {"200": {description: ok, content: {application/json: {schema: {type: object, properties: {data: {$ref: "#/components/schemas/S0"}}}}}}}
+    post:
+      operationId: y
+      requestBody: {content: {application/json: {schema: {type: object, properties: {data: {$ref: "#/components/schemas/S0"}}}}}}
+      responses: {"200": {description: ok}}
+`), openapi.Options{Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	ts, _, err := Build(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 20*time.Second {
+		t.Errorf("it took %s", took)
+	}
+	for i := range n {
+		if !ts[0].Sensitive[fmt.Sprintf("k%d", i)] && !ts[0].Sensitive[""] {
+			t.Errorf("k%d is not marked", i)
+		}
+	}
+	for range 2 {
+		if again, _, _ := Build(doc); again[1].Shape() != ts[1].Shape() {
+			t.Fatal("the same spec gave another schema")
+		}
 	}
 }

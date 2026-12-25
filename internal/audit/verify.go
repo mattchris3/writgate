@@ -23,9 +23,24 @@ type Report struct {
 	// outcome, or an outcome saying no response came back, that no
 	// recovered record has settled since.
 	Unknown []Record
+	// Found are the calls whose result was unknown until recovery found
+	// them applied.
+	Found []Found
+	// Spent are the intents that used up an Idempotency-Key: the API
+	// accepted the call. Those that recovery found applied are in Found.
+	// Each has only its request, tool and action, and a key comes
+	// once for each tool.
+	Spent []Record
 	// CutOff says the last line has no newline: a write was interrupted. It
 	// is removed the next time writgate opens the log.
 	CutOff bool
+}
+
+// Found is a call that recovery found applied.
+type Found struct {
+	Intent Record
+	Detail string // what the API has for it
+	Told   string // when an agent was first told, or ""
 }
 
 // OK reports whether the log is intact.
@@ -58,7 +73,19 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 	hashes := map[uint64]string{}  // by record number
 	open := map[uint64]Record{}    // intents with no outcome yet
 	unknown := map[uint64]Record{} // intents whose result isn't settled
+	found := map[uint64]*Found{}   // calls recovery found applied
+	spent := map[string]bool{}     // by toolKey
+	told := map[string]string{}    // when an agent was told a call with this key was applied
 	var order []uint64
+
+	spend := func(r Record) {
+		id := toolKey(r)
+		if id == "" || spent[id] {
+			return
+		}
+		spent[id] = true
+		rep.Spent = append(rep.Spent, Record{Seq: r.Seq, Tool: r.Tool, Request: r.Request, Action: r.Action})
+	}
 
 	in := bufio.NewReader(log)
 	prev, last := "", uint64(0) // the previous line's hash and record number
@@ -107,6 +134,19 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 			if r.Result != ResultUnknown {
 				delete(unknown, r.IntentSeq)
 			}
+			if r.Result == ResultCompleted && r.Response != nil && r.Response.Status >= 200 && r.Response.Status <= 299 {
+				spend(intent)
+			}
+		case TypeDenied:
+			// Several tries with one key are one call to the agent.
+			if f, ok := found[r.IntentSeq]; ok {
+				if f.Told == "" {
+					f.Told = r.Time
+				}
+				if id := toolKey(f.Intent); id != "" && told[id] == "" {
+					told[id] = r.Time
+				}
+			}
 		case TypeRecovered:
 			intent, ok := unknown[r.IntentSeq]
 			if !ok || intent.CallID != r.CallID {
@@ -116,11 +156,21 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 			if r.Result != ResultUnknown {
 				delete(unknown, r.IntentSeq)
 			}
+			// Without a lookup it was settled by a retry the agent made.
+			if r.Result == ResultApplied && (r.Request != nil || r.Rule == RulePerson) && intent.Request != nil {
+				found[r.IntentSeq] = &Found{Intent: intent, Detail: r.Error}
+			}
 		}
 	}
 	for _, n := range order {
 		if intent, ok := unknown[n]; ok {
 			rep.Unknown = append(rep.Unknown, intent)
+		}
+		if f, ok := found[n]; ok {
+			if f.Told == "" {
+				f.Told = told[toolKey(f.Intent)]
+			}
+			rep.Found = append(rep.Found, *f)
 		}
 	}
 
@@ -130,6 +180,15 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 		}
 	}
 	return rep, nil
+}
+
+// toolKey names a call by its tool and Idempotency-Key, or is "" when it
+// has no key that can be read.
+func toolKey(r Record) string {
+	if r.Request == nil || r.Request.IdempotencyKey == "" || Hidden(r.Request.IdempotencyKey) {
+		return ""
+	}
+	return r.Tool + "\x00" + r.Request.IdempotencyKey
 }
 
 // checkpoints compares each checkpoint with the log as it is now.
