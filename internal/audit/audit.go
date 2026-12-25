@@ -51,6 +51,10 @@ const (
 // sort as text.
 const timeLayout = "2006-01-02T15:04:05.000Z"
 
+// RulePerson is the rule of a recovered record a person wrote, with
+// `writgate audit settle`.
+const RulePerson = "settled by a person"
+
 // Record is one line of the log. Fields are written in this order, and a
 // field that doesn't apply to a record's type is left out.
 type Record struct {
@@ -59,12 +63,13 @@ type Record struct {
 	Time      string          `json:"time"`                 //
 	Type      string          `json:"type"`                 //
 	CallID    string          `json:"call_id"`              // shared by a call's intent and outcome
-	IntentSeq uint64          `json:"intent_seq,omitempty"` // outcome, recovered: the seq of the intent
+	IntentSeq uint64          `json:"intent_seq,omitempty"` // outcome, recovered: the seq of the intent; denied: of the earlier call in the way
 	Client    string          `json:"client,omitempty"`     // the MCP client, as "name/version"
 	Tool      string          `json:"tool"`                 //
 	Arguments json.RawMessage `json:"arguments,omitempty"`  // as the agent sent them, redacted
 	Rule      string          `json:"rule,omitempty"`       // the policy rule that decided
 	Policy    string          `json:"policy,omitempty"`     // digest of the policy in force
+	Action    string          `json:"action,omitempty"`     // intent of a write: a keyed hash of what it acts on
 	Request   *Request        `json:"request,omitempty"`    // intent: what will be sent; recovered: the lookup
 	Result    string          `json:"result,omitempty"`     // outcome, recovered: one of the Result constants
 	Error     string          `json:"error,omitempty"`      // why there is no response, or how the result was settled
@@ -173,6 +178,7 @@ func (l *Log) Append(r *Record, durable bool) (seq uint64, err error) {
 		return 0, l.err
 	}
 	r.V, r.Seq, r.Prev = Version, l.seq+1, l.prev
+	r.Error = Shorten(r.Error, MaxText)
 	r.Time = l.now().UTC().Format(timeLayout)
 	line, err := encode(r)
 	if err == nil {

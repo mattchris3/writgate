@@ -6,10 +6,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +22,7 @@ import (
 
 	"github.com/mattchris3/writgate/internal/audit"
 	"github.com/mattchris3/writgate/internal/policy"
+	"github.com/mattchris3/writgate/internal/recovery"
 	"github.com/mattchris3/writgate/internal/tools"
 	"github.com/mattchris3/writgate/internal/upstream"
 )
@@ -37,7 +42,27 @@ type Config struct {
 	// unknown after recovery. Each blocks a new attempt at the same action
 	// under a different Idempotency-Key.
 	Unresolved []audit.Record
-	Logger     *slog.Logger // nil discards logs
+	// Found are calls that recovery found applied. If no agent has been
+	// told, the next attempt at the same action is refused to say so. The
+	// same key is refused for good: the API may have forgotten it.
+	Found []audit.Found
+	// Spent are the intent records of calls the API took. Their keys are
+	// refused for any other action.
+	Spent []audit.Record
+	// NoticeFor is how long after saying that a call did happen the same
+	// action stays refused, so that a retry already on its way doesn't slip
+	// through. Zero means DefaultNoticeFor; negative means not at all.
+	NoticeFor time.Duration
+	// Stop, when done, cancels the calls being made: nobody is there any
+	// more to get their results. Nil never does.
+	Stop context.Context
+	// SettleAfter is passed on to recovery, which looks an unresolved call
+	// up when the agent tries the same action again.
+	SettleAfter time.Duration
+	// CallsPerMinute limits tools/call requests, of all clients together.
+	// Zero means no limit.
+	CallsPerMinute int
+	Logger         *slog.Logger // nil discards logs
 }
 
 // gate is what every call goes through.
@@ -48,40 +73,146 @@ type gate struct {
 	secrets []string
 	logger  *slog.Logger
 
+	recover *recovery.Recoverer
+	perMin  int // 0 means no limit
+	stop    context.Context
+
+	noticeFor time.Duration
+
+	settling sync.Mutex // held while a recovered record is written, so a call gets only one
+
 	mu         sync.Mutex
-	unresolved map[string]unresolved // by action
+	recent     []time.Time          // the calls let through in the last minute
+	limited    bool                 // the last call was over the limit
+	inFlight   map[string]*inFlight // writes being sent, by action
+	unresolved []unresolved         // writes with an unknown result, or one no agent knows
+	keys       map[string]*keyUse   // what each Idempotency-Key was used for, by keyID
 }
 
-// unresolved is a call whose result is unknown.
+// keyUse is the action an Idempotency-Key stands for. A key sent for
+// another one gets the first one's result, or hides whether the second one
+// arrived.
+type keyUse struct {
+	did   did
+	seq   uint64 // the intent, once it is known
+	calls int    // being made now
+	spent bool   // the API took a call with it
+}
+
+func keyID(t *tools.Tool, key string) string { return t.Name() + "\x00" + key }
+
+// DefaultNoticeFor is long enough for retries sent at the same moment.
+const DefaultNoticeFor = time.Minute
+
+// inFlight is a write that has been sent and not answered yet. The same
+// key can be on its way more than once: the API applies it once.
+type inFlight struct {
+	key   string
+	shown string // the key, redacted
+	calls int
+}
+
+// unresolved is a call whose result was unknown to the agent.
 type unresolved struct {
-	seq    uint64 // of its intent
-	callID string
-	key    string // its Idempotency-Key
+	intent audit.Record
+	tool   *tools.Tool // as it is now: it can have been renamed since
+	key    string      // its Idempotency-Key
+	did    did
+	found  string    // set once recovery found it applied: what the API has
+	told   time.Time // when an agent was told that
 }
 
-// action identifies what a call does, whatever key it carries: the tool
-// and its arguments without the Idempotency-Key. args are the redacted
-// arguments as written to the log, so a new call can be compared with a
-// call read back from it.
-func action(t *tools.Tool, args []byte) string {
-	var m map[string]json.RawMessage
-	if json.Unmarshal(args, &m) != nil {
-		return t.Name() + " " + string(args)
-	}
-	for name, arg := range t.Args {
-		if arg.In == tools.InHeader && strings.EqualFold(arg.Name, upstream.IdempotencyHeader) {
-			delete(m, name)
-		}
-	}
-	rest, _ := json.Marshal(m) // keys sorted
-	return t.Name() + " " + string(rest)
+// did says what a call does, in each way that can be compared.
+type did struct {
+	exact  string       // by its real arguments; not known for a call from the log
+	signed string       // the same under a keyed hash; empty when the API key or the tool has changed since
+	logged tools.Action // by its arguments as they are in the log
 }
+
+// same reports whether two calls of one tool do the same, going by the most
+// exact form that both have. From the log alone, what neither shows counts
+// as the same: refusing a new call costs less than paying twice.
+func (d did) same(o did) bool {
+	switch {
+	case d.exact != "" && o.exact != "":
+		return d.exact == o.exact
+	case d.signed != "" && o.signed != "":
+		return d.signed == o.signed
+	}
+	return d.logged.MayBe(o.logged, audit.Hidden)
+}
+
+// fromLog returns what a call in the log did, and the tool it was made
+// with. The tool is nil when the spec no longer has it.
+func (g *gate) fromLog(ts []*tools.Tool, intent audit.Record) (*tools.Tool, did) {
+	if intent.Request == nil {
+		return nil, did{}
+	}
+	t := tools.Find(ts, intent.Tool, intent.Request.Method, intent.Request.URL)
+	if t == nil {
+		return nil, did{}
+	}
+	d := did{logged: t.Action(intent.Arguments)}
+	if g.client.Signed(t, intent.Action) {
+		d.signed = intent.Action
+	}
+	return t, d
+}
+
+// sameKey reports whether a call has this one's key. A key redacted in the
+// log can't be compared, so it never matches.
+func (u unresolved) sameKey(key string) bool {
+	return key != "" && key == u.key && !audit.Hidden(u.key)
+}
+
+// shown is the key as it may be written down.
+func (u unresolved) shown() string { return u.intent.Request.IdempotencyKey }
+
+// KeyLifetime is how long after a call a retry with the same key is trusted
+// to be recognised by the API. Many keep keys for a day.
+const KeyLifetime = 12 * time.Hour
 
 // UnresolvedMessage is the result text for a call refused because an
-// earlier attempt at the same action has an unknown result.
-func UnresolvedMessage(tool, key string) string {
-	return fmt.Sprintf("Refused by writgate: an earlier %s with the same arguments has an unknown result, so it may already have happened. "+
-		"Retry with the same Idempotency-Key (%s), which cannot apply it twice, or ask an operator to run `writgate audit recover`. Request not sent.", tool, key)
+// earlier attempt at the same action has an unknown result, and why it is.
+// sameKey says whether a retry with its key is still safe.
+func UnresolvedMessage(tool, key, why string, sameKey bool) string {
+	next := "A person has to check it, and record what happened with \"writgate audit settle\"."
+	if key != "" && sameKey {
+		next = fmt.Sprintf("Retry with the same Idempotency-Key (%s) and arguments, or try again later.", key)
+	}
+	return fmt.Sprintf("Refused by writgate: an earlier %s on the same target has an unknown result, so it may already have happened (%s). "+
+		"%s Request not sent.", tool, why, next)
+}
+
+// AppliedMessage is the result text for a call refused because an earlier
+// attempt at the same action turns out to have happened.
+func AppliedMessage(tool, key, detail string) string {
+	return fmt.Sprintf("Refused by writgate: an earlier %s on the same target (Idempotency-Key %s) did reach the API: %s. "+
+		"Check whether another one is still needed; if it is, wait a minute and call again with a new Idempotency-Key. Request not sent.", tool, key, detail)
+}
+
+// KeyUsedMessage is the result text for a call refused because its
+// Idempotency-Key stands for a call with other arguments. open says that
+// the result of that one isn't known. An agent that only worded a retry
+// differently must not take this as advice to send it under a new key.
+func KeyUsedMessage(tool, key string, open bool) string {
+	result := "the API accepted that call, so if this is meant to be the same action, check the result of that call first"
+	if open {
+		result = "the result of that call is unknown, so if this is meant to be the same action, it may already have happened: retry it with this key and exactly the arguments of that call"
+	}
+	return fmt.Sprintf("Refused by writgate: this Idempotency-Key (%s) was already used for a %s with other arguments, and %s. "+
+		"Use a new Idempotency-Key only for a different action. Request not sent.", key, tool, result)
+}
+
+// InProgressMessage is the result text for a call refused because the same
+// action is still on its way.
+func InProgressMessage(tool, key string) string {
+	with := ""
+	if key != "" {
+		with = fmt.Sprintf(" (Idempotency-Key %s)", key)
+	}
+	return fmt.Sprintf("Refused by writgate: another %s on the same target%s is still in progress. "+
+		"Wait for its result. Request not sent.", tool, with)
 }
 
 // New builds the MCP server. Decisions are made once, at startup: one
@@ -94,14 +225,44 @@ func New(cfg Config) (*mcp.Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	g := &gate{client: cfg.Client, policy: cfg.Policy, audit: cfg.Audit, secrets: cfg.Secrets, logger: logger, unresolved: map[string]unresolved{}}
-	byName := map[string]*tools.Tool{}
-	for _, t := range cfg.Tools {
-		byName[t.Name()] = t
+	g := &gate{client: cfg.Client, policy: cfg.Policy, audit: cfg.Audit, secrets: cfg.Secrets, logger: logger,
+		inFlight: map[string]*inFlight{}, keys: map[string]*keyUse{}, perMin: cfg.CallsPerMinute, stop: cfg.Stop, noticeFor: cfg.NoticeFor,
+		recover: &recovery.Recoverer{Client: cfg.Client, Tools: cfg.Tools, Log: cfg.Audit, Secrets: cfg.Secrets, SettleAfter: cfg.SettleAfter}}
+	if g.noticeFor == 0 {
+		g.noticeFor = DefaultNoticeFor
+	}
+	add := func(u unresolved) {
+		if u.tool, u.did = g.fromLog(cfg.Tools, u.intent); u.tool == nil {
+			logger.Warn("a call with an unsettled result was made with a tool the spec no longer has, so the same action under another tool is not caught",
+				"tool", u.intent.Tool, "record", u.intent.Seq)
+			return
+		}
+		if u.tool.ReadOnly() || u.found != "" && u.tool.Idempotent() {
+			return
+		}
+		u.key = u.intent.Request.IdempotencyKey
+		g.unresolved = append(g.unresolved, u)
+		if u.key != "" && !audit.Hidden(u.key) && g.keys[keyID(u.tool, u.key)] == nil {
+			g.keys[keyID(u.tool, u.key)] = &keyUse{did: u.did, seq: u.intent.Seq, spent: u.found != ""}
+		}
 	}
 	for _, intent := range cfg.Unresolved {
-		if t, ok := byName[intent.Tool]; ok && !t.ReadOnly() && intent.Request != nil {
-			g.unresolved[action(t, intent.Arguments)] = unresolved{seq: intent.Seq, callID: intent.CallID, key: intent.Request.IdempotencyKey}
+		if intent.Request != nil {
+			add(unresolved{intent: intent})
+		}
+	}
+	for _, f := range cfg.Found {
+		if f.Intent.Request != nil {
+			u := unresolved{intent: f.Intent, found: f.Detail}
+			if f.Told != "" {
+				u.told, _ = time.Parse(time.RFC3339, f.Told)
+			}
+			add(u)
+		}
+	}
+	for _, intent := range cfg.Spent {
+		if t, d := g.fromLog(cfg.Tools, intent); t != nil && d.signed != "" {
+			g.keys[keyID(t, intent.Request.IdempotencyKey)] = &keyUse{did: did{signed: d.signed}, seq: intent.Seq, spent: true}
 		}
 	}
 
@@ -117,6 +278,9 @@ func New(cfg Config) (*mcp.Server, error) {
 			continue
 		}
 		s.AddTool(t.Def, g.handler(t, d))
+		if why := t.Unprotected(); why != "" {
+			logger.Warn("a repeated call may not be caught: "+why, "tool", t.Name())
+		}
 		logger.Info("tool served", "tool", t.Name(), "rule", d.Rule)
 	}
 	s.AddReceivingMiddleware(g.denyHidden(known, denied))
@@ -131,6 +295,7 @@ func DeniedMessage(tool string) string {
 // Result texts for a call refused because of the audit log.
 const (
 	StoppedMessage = "Refused by writgate: the audit log has failed, so no calls are accepted until an operator restarts writgate. Request not sent."
+	LimitedMessage = "Refused by writgate: too many calls. Wait a few seconds and try again. Request not sent."
 	refusedMessage = "Refused by writgate: the call could not be written to the audit log. Request not sent."
 )
 
@@ -138,6 +303,8 @@ const (
 // record.
 func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ctx, done := g.untilGone(ctx, req)
+		defer done()
 		if g.audit == nil {
 			return g.client.Call(ctx, t, req.Params.Arguments), nil
 		}
@@ -145,45 +312,50 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 			return refusal(StoppedMessage), nil
 		}
 		red := audit.NewRedactor(t.Sensitive, g.secrets...)
+		p, invalid := g.client.Prepare(t, req.Params.Arguments)
+		args := g.arguments(red, t, req.Params.Arguments, invalid == nil)
 		intent := &audit.Record{
 			Type:      audit.TypeIntent,
 			CallID:    audit.NewCallID(),
-			Client:    clientName(req),
+			Client:    g.clientName(req),
 			Tool:      t.Name(),
-			Arguments: arguments(red, req.Params.Arguments),
+			Arguments: audit.LimitArguments(args),
 			Rule:      d.Rule,
 			Policy:    g.policy.Digest,
 		}
-		p, invalid := g.client.Prepare(t, req.Params.Arguments)
 		if p != nil {
+			hideAlike(g.client, p, t, req.Params.Arguments, args)
 			if p.SafeURL != p.URL {
 				red.Mark("request.url")
 			}
 			intent.Request = &audit.Request{
 				Method:         p.Method,
 				URL:            red.Text("request.url", p.SafeURL),
-				IdempotencyKey: red.Text("request.idempotency_key", p.IdempotencyKey),
+				IdempotencyKey: red.Text("request.idempotency_key", p.SafeKey),
 			}
 		}
 		intent.Redacted = red.TakePaths()
 
-		// A write is refused while an earlier attempt at the same action
-		// is unresolved, unless it reuses that attempt's key: the API then
-		// answers with the first result instead of applying it again.
-		act, key := "", ""
+		// A write is refused while the same action is on its way or
+		// unresolved under another key. PUT and DELETE are left alone:
+		// repeating one changes nothing more.
+		var act did
 		if !t.ReadOnly() && p != nil {
-			act, key = action(t, intent.Arguments), intent.Request.IdempotencyKey
-			g.mu.Lock()
-			earlier, blocked := g.unresolved[act]
-			g.mu.Unlock()
-			if blocked && (key == "" || key != earlier.key) {
-				intent.Type, intent.Request = audit.TypeDenied, nil
-				intent.Rule = fmt.Sprintf("unresolved call: record %d", earlier.seq)
-				g.logger.Warn("call refused: an earlier attempt is unresolved", "tool", t.Name(), "record", earlier.seq)
-				if _, err := g.audit.Append(intent, true); err != nil {
-					g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
+			action := t.Action(req.Params.Arguments)
+			act = did{exact: action.String(), signed: g.client.Sign(t, action), logged: t.Action(intent.Arguments)}
+			intent.Action = act.signed
+			if !t.Idempotent() {
+				release, why, text := g.claim(ctx, t, act, p)
+				if text != "" {
+					intent.Type, intent.Request, intent.Action = audit.TypeDenied, nil, ""
+					intent.Rule, intent.IntentSeq = why.rule, why.earlier
+					g.logger.Warn("call refused", "tool", t.Name(), "rule", why.rule)
+					if _, err := g.audit.Append(intent, true); err != nil {
+						g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
+					}
+					return refusal(text), nil
 				}
-				return refusal(UnresolvedMessage(t.Name(), earlier.key)), nil
+				defer release()
 			}
 		}
 
@@ -199,7 +371,7 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 		var result *mcp.CallToolResult
 		if invalid != nil {
 			outcome.Result = audit.ResultNotSent
-			outcome.Error = red.Text("error", resultText(invalid))
+			outcome.Error = "Invalid arguments, request not sent" // the reason can repeat a value
 			result = invalid
 		} else {
 			start := time.Now()
@@ -208,12 +380,19 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 			outcome.Duration = &ms
 			if sendErr != nil {
 				outcome.Result = audit.ResultUnknown
+				if notSent := (*upstream.NotSentError)(nil); errors.As(sendErr, &notSent) {
+					outcome.Result = audit.ResultNotSent
+				}
 				outcome.Error = red.Text("error", strings.ReplaceAll(sendErr.Error(), p.URL, p.SafeURL))
 			} else {
 				outcome.Result = audit.ResultCompleted
+				if upstream.Uncertain(t, resp.Status) {
+					outcome.Result = audit.ResultUnknown
+					outcome.Error = fmt.Sprintf("HTTP %d does not say whether the call was applied", resp.Status)
+				}
 				outcome.Response = red.Response(resp.Status, resp.Body, resp.Truncated)
 			}
-			result = upstream.Result(p, resp, sendErr)
+			result = g.client.Result(p, resp, sendErr)
 		}
 		outcome.Redacted = red.TakePaths()
 
@@ -227,39 +406,269 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 				"tool", t.Name(), "call_id", intent.CallID, "intent_seq", seq, "err", err)
 			return result, nil
 		}
-		if act != "" {
-			g.settle(act, key, intent, outcome)
+		if act.exact != "" {
+			g.settle(t, act, p.IdempotencyKey, intent, outcome)
 		}
 		return result, nil
 	}
 }
 
-// settle keeps the unresolved calls up to date after a write.
-func (g *gate) settle(act, key string, intent, outcome *audit.Record) {
+// reason is why a call was refused, for its record.
+type reason struct {
+	rule    string
+	earlier uint64 // the intent of the call in the way, if it is in the log
+}
+
+// claim reserves an action for one call. It returns a function that gives
+// the action up again, or the reason and text to refuse the call with.
+func (g *gate) claim(ctx context.Context, t *tools.Tool, act did, p *upstream.Prepared) (release func(), why reason, text string) {
+	key, id := p.IdempotencyKey, t.Name()+" "+act.exact
+	g.mu.Lock()
+	use := g.keys[keyID(t, key)]
+	if key != "" && use != nil && !use.did.same(act) {
+		rule := "the Idempotency-Key is in use for another action"
+		if use.seq != 0 {
+			rule = fmt.Sprintf("the Idempotency-Key was used for another action: record %d", use.seq)
+		}
+		open := !use.spent
+		g.mu.Unlock()
+		return nil, reason{rule: rule}, KeyUsedMessage(t.Name(), p.SafeKey, open)
+	}
+	now := g.inFlight[id]
+	if now != nil && (key == "" || key != now.key) {
+		g.mu.Unlock()
+		return nil, reason{rule: "the same action is in progress"}, InProgressMessage(t.Name(), now.shown)
+	}
+	if now == nil {
+		now = &inFlight{key: key, shown: p.SafeKey}
+		g.inFlight[id] = now
+	}
+	now.calls++
+	if key != "" {
+		if use == nil {
+			use = &keyUse{did: act}
+			g.keys[keyID(t, key)] = use
+		}
+		use.calls++
+	}
+	var earlier []unresolved
+	for _, u := range g.unresolved {
+		if u.tool == t && u.did.same(act) {
+			earlier = append(earlier, u)
+		}
+	}
+	g.mu.Unlock()
+
+	release = func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if now.calls--; now.calls == 0 {
+			delete(g.inFlight, id)
+		}
+		if use != nil {
+			use.calls--
+			g.freeKey(t, key)
+		}
+	}
+	for _, u := range earlier {
+		same := u.sameKey(key)
+		why := reason{fmt.Sprintf("unresolved call: record %d", u.intent.Seq), u.intent.Seq}
+		// A retry with the same key soon after is the safe way to get the
+		// result. Later the API may have forgotten the key, so it is asked
+		// first, as it is for any other key.
+		if u.found == "" && same && !g.recover.Settled(u.intent) {
+			continue
+		}
+		left, unknown, err := g.lookup(ctx, u)
+		switch {
+		case err != nil:
+			release()
+			g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
+			return nil, why, refusedMessage
+		case left == nil:
+			continue // it didn't happen
+		case unknown != "":
+			young := recovery.Age(u.intent) < KeyLifetime && u.key != "" && !audit.Hidden(u.key)
+			if same && young {
+				continue
+			}
+			release()
+			return nil, why, UnresolvedMessage(t.Name(), u.shown(), unknown, young)
+		}
+		if g.tell(u.intent.Seq, same) {
+			release()
+			return nil, why, AppliedMessage(t.Name(), u.shown(), left.found)
+		}
+	}
+	return release, reason{}, ""
+}
+
+// freeKey forgets a key that no call with it reached the API for. g.mu is
+// held.
+func (g *gate) freeKey(t *tools.Tool, key string) {
+	use := g.keys[keyID(t, key)]
+	if use == nil || use.spent || use.calls > 0 {
+		return
+	}
+	if !slices.ContainsFunc(g.unresolved, func(u unresolved) bool { return u.tool == t && u.key == key }) {
+		delete(g.keys, keyID(t, key))
+	}
+}
+
+// tell reports whether a call must be refused to say that an earlier one
+// did happen. The same key is refused for good. Another key is refused
+// until the agent has had time to read it.
+func (g *gate) tell(seq uint64, same bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	i := g.find(seq)
+	if i < 0 {
+		return false
+	}
+	u := &g.unresolved[i]
+	first := u.told.IsZero()
+	if first {
+		u.told = time.Now()
+		// Several lost tries with one key are one call to the agent, so it
+		// is told once.
+		for j := range g.unresolved {
+			if o := &g.unresolved[j]; o.tool == u.tool && o.sameKey(u.key) && o.told.IsZero() {
+				o.told = u.told
+			}
+		}
+	}
+	return first || same || time.Since(u.told) < g.noticeFor
+}
+
+// find returns the place of an unresolved call, or -1. g.mu is held.
+func (g *gate) find(seq uint64) int {
+	return slices.IndexFunc(g.unresolved, func(u unresolved) bool { return u.intent.Seq == seq })
+}
+
+// lookup asks the API about an unresolved call and writes the answer down.
+// It returns the call, now with what was found; or nil if it didn't happen
+// or is settled; or why its result is still unknown.
+func (g *gate) lookup(ctx context.Context, u unresolved) (left *unresolved, unknown string, err error) {
+	if u.found != "" {
+		return &u, "", nil
+	}
+	rec := g.recover.Lookup(ctx, u.intent)
+
+	// Another retry can have asked at the same time and been first.
+	g.settling.Lock()
+	defer g.settling.Unlock()
+	g.mu.Lock()
+	i := g.find(u.intent.Seq)
+	if i >= 0 {
+		u = g.unresolved[i]
+	}
+	g.mu.Unlock()
+	switch {
+	case i < 0:
+		return nil, "", nil
+	case u.found != "":
+		return &u, "", nil
+	}
+	if _, err := g.audit.Append(rec, true); err != nil {
+		return nil, "", err
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	i = g.find(u.intent.Seq) // only moved: removing one takes g.settling
+	switch rec.Result {
+	case audit.ResultNotApplied:
+		g.unresolved = slices.Delete(g.unresolved, i, i+1)
+		g.freeKey(u.tool, u.key)
+		return nil, "", nil
+	case audit.ResultUnknown:
+		return &u, rec.Error, nil
+	}
+	u.found = rec.Error
+	g.unresolved[i] = u
+	if use := g.keys[keyID(u.tool, u.key)]; use != nil {
+		use.spent = true
+	}
+	return &u, "", nil
+}
+
+// settle keeps the unresolved calls up to date after a write.
+func (g *gate) settle(t *tools.Tool, act did, key string, intent, outcome *audit.Record) {
 	if outcome.Result == audit.ResultUnknown {
-		if _, already := g.unresolved[act]; !already {
-			g.unresolved[act] = unresolved{seq: intent.Seq, callID: intent.CallID, key: key}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.unresolved = append(g.unresolved, unresolved{intent: *intent, tool: t, key: key, did: act})
+		if use := g.keys[keyID(t, key)]; use != nil && use.seq == 0 {
+			use.seq = intent.Seq
 		}
 		return
 	}
+	if outcome.Response == nil || outcome.Response.Status < 200 || outcome.Response.Status > 299 {
+		return
+	}
 	// A retry with the same key that the API accepted settles the earlier
-	// attempt: whichever of the two reached it, it was applied once.
-	earlier, ok := g.unresolved[act]
-	if !ok || outcome.Response == nil || outcome.Response.Status < 200 || outcome.Response.Status > 299 {
-		return
+	// attempts: whichever of them reached it, it was applied once. So does
+	// an exact repeat of a call without a key, which is a PUT or DELETE.
+	settles := func(u unresolved) bool {
+		repeat := key == "" && u.key == "" && bytes.Equal(u.intent.Arguments, intent.Arguments)
+		return u.found == "" && u.tool == t && u.did.same(act) && (u.sameKey(key) || repeat)
 	}
-	rec := &audit.Record{
-		Type: audit.TypeRecovered, CallID: earlier.callID, IntentSeq: earlier.seq, Tool: intent.Tool,
-		Result: audit.ResultApplied,
-		Error:  fmt.Sprintf("settled by record %d, a retry with the same Idempotency-Key that the API accepted", outcome.Seq),
+	how := "a retry with the same Idempotency-Key"
+	if key == "" {
+		how = "the same call again"
 	}
-	if _, err := g.audit.Append(rec, true); err != nil {
-		g.logger.Error("audit log failed; refusing calls", "tool", intent.Tool, "err", err)
-		return
+	g.settling.Lock()
+	defer g.settling.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if use := g.keys[keyID(t, key)]; use != nil && !use.spent {
+		use.spent = true
+		if use.seq == 0 {
+			use.seq = intent.Seq
+		}
+		if use.did.signed != "" { // enough, and small
+			use.did = did{signed: use.did.signed}
+		}
 	}
-	delete(g.unresolved, act)
+	var left []unresolved
+	for i, u := range g.unresolved {
+		if !settles(u) {
+			left = append(left, u)
+			continue
+		}
+		rec := &audit.Record{
+			Type: audit.TypeRecovered, CallID: u.intent.CallID, IntentSeq: u.intent.Seq, Tool: intent.Tool,
+			Result: audit.ResultApplied,
+			Error:  fmt.Sprintf("settled by record %d, %s that the API accepted", outcome.Seq, how),
+		}
+		if _, err := g.audit.Append(rec, true); err != nil {
+			g.logger.Error("audit log failed; refusing calls", "tool", intent.Tool, "err", err)
+			left = append(left, g.unresolved[i:]...)
+			break
+		}
+	}
+	g.unresolved = left
+}
+
+// overLimit counts a call against the limit. first says it is the first
+// one refused since calls were last let through.
+func (g *gate) overLimit() (over, first bool) {
+	if g.perMin <= 0 {
+		return false, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	old := 0
+	for old < len(g.recent) && now.Sub(g.recent[old]) >= time.Minute {
+		old++
+	}
+	g.recent = g.recent[old:]
+	if over = len(g.recent) >= g.perMin; !over {
+		g.recent = append(g.recent, now)
+	}
+	first = over && !g.limited
+	g.limited = over
+	return over, first
 }
 
 // denyHidden answers a tools/call for a hidden tool with a denial result,
@@ -274,15 +683,30 @@ func (g *gate) denyHidden(known map[string]*tools.Tool, denied map[string]policy
 				return next(ctx, method, req)
 			}
 			name := call.Params.Name
+			logged := g.label(name)
+			// Only the first refusal is recorded: writing each one would
+			// let a flood fill the log after all.
+			if over, first := g.overLimit(); over {
+				if first && g.audit != nil {
+					g.logger.Warn("calls refused: over the limit", "tool", logged, "per_minute", g.perMin)
+					rec := &audit.Record{Type: audit.TypeDenied, CallID: audit.NewCallID(), Client: g.clientName(call), Tool: logged,
+						Rule: fmt.Sprintf("over the limit of %d calls a minute", g.perMin), Policy: g.policy.Digest}
+					if _, err := g.audit.Append(rec, true); err != nil {
+						g.logger.Error("audit log failed; refusing calls", "tool", logged, "err", err)
+					}
+				}
+				return refusal(LimitedMessage), nil
+			}
 			t, exists := known[name]
 			d, isDenied := denied[name]
 			if exists && !isDenied {
 				return next(ctx, method, req)
 			}
-			rec := &audit.Record{Type: audit.TypeDenied, CallID: audit.NewCallID(), Client: clientName(call), Tool: name, Policy: g.policy.Digest}
+			rec := &audit.Record{Type: audit.TypeDenied, CallID: audit.NewCallID(), Client: g.clientName(call), Tool: logged, Policy: g.policy.Digest}
 			if exists {
 				red := audit.NewRedactor(t.Sensitive, g.secrets...)
-				rec.Arguments = arguments(red, call.Params.Arguments)
+				_, invalid := g.client.Prepare(t, call.Params.Arguments)
+				rec.Arguments = audit.LimitArguments(g.arguments(red, t, call.Params.Arguments, invalid == nil))
 				rec.Rule = d.Rule
 				rec.Redacted = red.TakePaths()
 			} else {
@@ -290,10 +714,10 @@ func (g *gate) denyHidden(known map[string]*tools.Tool, denied map[string]policy
 				// sensitive, so none are written.
 				rec.Rule = "unknown tool"
 			}
-			g.logger.Warn("call denied", "tool", name, "rule", rec.Rule)
+			g.logger.Warn("call denied", "tool", logged, "rule", rec.Rule)
 			if g.audit != nil {
 				if _, err := g.audit.Append(rec, true); err != nil {
-					g.logger.Error("audit log failed; refusing calls", "tool", name, "err", err)
+					g.logger.Error("audit log failed; refusing calls", "tool", logged, "err", err)
 				}
 			}
 			if !exists {
@@ -305,52 +729,107 @@ func (g *gate) denyHidden(known map[string]*tools.Tool, denied map[string]policy
 }
 
 // arguments returns the agent's arguments, redacted, for a record. Input
-// that isn't JSON is written as a JSON string.
-func arguments(red *audit.Redactor, raw []byte) []byte {
-	if len(strings.TrimSpace(string(raw))) == 0 {
+// that isn't a JSON object has no field names to tell a secret by. Nor can
+// they be trusted in a call that doesn't fit the schema: a misspelled
+// "pasword", an object sent as text or a customer's name where an id
+// belongs would show one. Neither is ever sent, so only the size is
+// written, and which of the tool's arguments were there.
+func (g *gate) arguments(red *audit.Redactor, t *tools.Tool, raw []byte, valid bool) []byte {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	if out, ok := red.JSON("arguments", raw); ok {
-		return out
+	for name := range t.Args {
+		red.Keep("arguments." + name)
 	}
-	quoted, _ := json.Marshal(string(raw))
-	out, _ := red.JSON("arguments", quoted)
+	out, ok := red.JSON("arguments", raw)
+	switch {
+	case !ok || raw[0] != '{':
+		return fmt.Appendf(nil, `"[unreadable: %d bytes, not a JSON object]"`, len(raw))
+	case !valid:
+		var given map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &given)
+		names := []string{}
+		for name := range given {
+			if _, known := t.Args[name]; known {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		text, _ := json.Marshal(fmt.Sprintf("[not logged: %d bytes that don't fit the tool's schema; %d arguments, of which it has: %s]", len(raw), len(given), strings.Join(names, ", ")))
+		return text
+	}
 	return out
+}
+
+// hideAlike leaves out of the logged URL and key every argument that is
+// masked in the logged arguments, also when its value is too short to be
+// searched for.
+func hideAlike(c *upstream.Client, p *upstream.Prepared, t *tools.Tool, raw, logged []byte) {
+	var fields map[string]any
+	_ = json.Unmarshal(logged, &fields)
+	like := *t
+	like.Sensitive = maps.Clone(t.Sensitive)
+	for name, v := range fields {
+		if s, ok := v.(string); ok && strings.Contains(s, audit.Marker) {
+			like.Sensitive[name] = true
+		}
+	}
+	if len(like.Sensitive) == len(t.Sensitive) {
+		return
+	}
+	if safe, _ := c.Prepare(&like, raw); safe != nil {
+		p.SafeURL, p.SafeKey = safe.SafeURL, safe.SafeKey
+	}
 }
 
 // clientName is the MCP client as it introduced itself, e.g.
 // "claude-code/2.1.0". It is a label, not a verified identity. Over
 // stateless HTTP a call arrives without that introduction, so the
 // User-Agent header stands in.
-func clientName(req *mcp.CallToolRequest) string {
+func (g *gate) clientName(req *mcp.CallToolRequest) string {
 	if req.Session != nil && req.Session.InitializeParams() != nil && req.Session.InitializeParams().ClientInfo != nil {
 		if info := req.Session.InitializeParams().ClientInfo; info.Name != "" {
-			if info.Version == "" {
-				return info.Name
+			name := info.Name
+			if info.Version != "" {
+				name += "/" + info.Version
 			}
-			return info.Name + "/" + info.Version
+			return g.label(name)
 		}
 	}
 	if req.Extra != nil {
 		if ua := req.Extra.Header.Get("User-Agent"); ua != "" {
-			return ua[:min(len(ua), maxClientName)]
+			return g.label(ua)
 		}
 	}
 	return "unknown"
 }
 
-// maxClientName caps a User-Agent used as the client label.
-const maxClientName = 100
+// label is a name the agent picked, as it is written down.
+func (g *gate) label(name string) string {
+	return audit.Shorten(audit.NewRedactor(nil, g.secrets...).Text("", name), audit.MaxName)
+}
+
+// untilGone returns a context that is also done once nobody waits for the
+// call's result: its HTTP client hung up, or writgate is stopping. A call
+// that ends that way is recorded as unknown, so a retry looks it up,
+// instead of as completed with a result no agent has seen.
+func (g *gate) untilGone(ctx context.Context, req *mcp.CallToolRequest) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	stops := []func() bool{}
+	for _, gone := range []context.Context{g.stop, caller(req)} {
+		if gone != nil {
+			stops = append(stops, context.AfterFunc(gone, cancel))
+		}
+	}
+	return ctx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
+}
 
 func refusal(text string) *mcp.CallToolResult {
 	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}
-}
-
-func resultText(r *mcp.CallToolResult) string {
-	for _, c := range r.Content {
-		if t, ok := c.(*mcp.TextContent); ok {
-			return t.Text
-		}
-	}
-	return ""
 }

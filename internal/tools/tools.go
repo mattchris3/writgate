@@ -6,8 +6,10 @@ package tools
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -45,9 +47,19 @@ type Tool struct {
 	// Input is the resolved input schema, used to validate arguments before
 	// any request is sent.
 	Input *jsonschema.Resolved
+	// Identity names the arguments that say what a call acts on, so that a
+	// second attempt is known for the same action: the required ones, or
+	// those the operation lists in "x-writgate-identity". A field inside an
+	// argument is "body.amount". Empty means all of them.
+	Identity []string
+	identity [][]string // Identity, name by name
+	loose    bool       // an optional field in it can make a retry look new
+	shape    string
+	takesKey bool // has an Idempotency-Key argument
 	// Sensitive holds the names of fields whose values must never be
 	// written to the audit log: those marked "format: password" or
-	// "x-writgate-sensitive: true" anywhere in the request or response.
+	// "x-writgate-sensitive: true" anywhere in the request or a response.
+	// The empty name means a whole response body is marked.
 	Sensitive map[string]bool
 	// Lookup is the read-only tool that finds this call's result by
 	// Idempotency-Key when it is unknown, from "x-writgate-lookup". It is
@@ -65,6 +77,10 @@ func (t *Tool) Name() string { return t.Def.Name }
 
 // ReadOnly reports whether the tool is in the policy group "readonly".
 func (t *Tool) ReadOnly() bool { return t.Def.Annotations.ReadOnlyHint }
+
+// Idempotent reports whether doing the call twice is the same as doing it
+// once, by HTTP's rules: true for PUT and DELETE.
+func (t *Tool) Idempotent() bool { return t.Def.Annotations.IdempotentHint }
 
 // Destructive reports whether the tool is in the policy group "destructive".
 func (t *Tool) Destructive() bool {
@@ -101,7 +117,7 @@ func Build(doc *v3.Document) (tools []*Tool, warnings []string, err error) {
 		for op := item.GetOperations().First(); op != nil; op = op.Next() {
 			method := strings.ToUpper(op.Key())
 			call := method + " " + path
-			t, skip, err := build(method, path, item, op.Value(), hidden)
+			t, skip, err := build(doc, method, path, item, op.Value(), hidden)
 			if err != nil {
 				return nil, nil, fmt.Errorf("%s: %w", call, err)
 			}
@@ -113,6 +129,9 @@ func Build(doc *v3.Document) (tools []*Tool, warnings []string, err error) {
 				return nil, nil, fmt.Errorf("tool name %q is used by both %s and %s; set %s on one of them", t.Name(), prev, call, extName)
 			}
 			seen[t.Name()] = call
+			for _, code := range markResponses(doc, op.Value(), t.Sensitive) {
+				warnings = append(warnings, fmt.Sprintf("%s: the schema of its %s response can't be read, so none of the tool's responses are logged", call, code))
+			}
 			tools = append(tools, t)
 		}
 	}
@@ -166,14 +185,23 @@ func paramKey(in, name string) string {
 
 // build maps one operation. It returns a non-empty skip reason when the
 // operation can't be served.
-func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[string]bool) (*Tool, string, error) {
+func build(doc *v3.Document, method, path string, item *v3.PathItem, op *v3.Operation, hidden map[string]bool) (*Tool, string, error) {
 	name, err := toolName(op, method, path)
 	if err != nil {
 		return nil, "", err
 	}
 	t := &Tool{Method: method, Path: path, Args: map[string]Arg{}, Sensitive: map[string]bool{}}
 	props := map[string]any{}
+	var bodySchema map[string]any
 	var required []string
+	in := &inliner{doc: doc}
+	// refused tells an operation that can't be served from a broken spec.
+	refused := func(err error) (*Tool, string, error) {
+		if errors.Is(err, errRef) {
+			return nil, err.Error(), nil
+		}
+		return nil, "", err
+	}
 
 	for _, p := range mergeParams(item.Parameters, op.Parameters) {
 		if hidden[paramKey(p.In, p.Name)] {
@@ -189,15 +217,15 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 		if _, clash := props[p.Name]; clash {
 			return nil, fmt.Sprintf("two parameters are both named %q", p.Name), nil
 		}
-		s, err := paramSchema(p)
+		s, err := in.param(p)
 		if err != nil {
-			return nil, "", fmt.Errorf("parameter %q: %w", p.Name, err)
+			return refused(fmt.Errorf("parameter %q: %w", p.Name, err))
 		}
 		if p.Description != "" {
 			s["description"] = p.Description
 		}
 		if p.Extensions != nil {
-			if n, ok := p.Extensions.Get(extSensitive); ok && n.Value == "true" {
+			if n, ok := p.Extensions.Get(extSensitive); ok && strings.EqualFold(n.Value, "true") {
 				t.Sensitive[p.Name] = true
 			}
 		}
@@ -213,10 +241,11 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 		if mt == nil {
 			return nil, "request body has no JSON media type", nil
 		}
-		body, err := inlineSchema(mt.Schema)
+		body, err := in.schema(mt.Schema)
 		if err != nil {
-			return nil, "", fmt.Errorf("request body: %w", err)
+			return refused(fmt.Errorf("request body: %w", err))
 		}
+		bodySchema = body
 		bodyRequired := rb.Required != nil && *rb.Required
 		fields, isObject := body["properties"].(map[string]any)
 		clash := false
@@ -226,9 +255,13 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 			}
 		}
 		if isObject && !clash && body["type"] != "array" {
+			marked := isSensitive(body, in.defs)
 			for k, v := range fields {
 				props[k] = v
 				t.Args[k] = Arg{In: InBodyField, Name: k}
+				if marked {
+					t.Sensitive[k] = true
+				}
 			}
 			if bodyRequired {
 				if req, ok := body["required"].([]any); ok {
@@ -252,6 +285,9 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 	}
 
 	input := map[string]any{"type": "object", "properties": props, "additionalProperties": false}
+	if len(in.defs) > 0 {
+		input["$defs"] = in.defs
+	}
 	if len(required) > 0 {
 		sort.Strings(required)
 		input["required"] = required
@@ -261,26 +297,25 @@ func build(method, path string, item *v3.PathItem, op *v3.Operation, hidden map[
 		return nil, "", fmt.Errorf("input schema: %w", err)
 	}
 	t.Input = resolved
-
-	output, err := outputSchema(op)
-	if err != nil {
-		return nil, "", fmt.Errorf("response schema: %w", err)
+	if err := t.identify(op, input, required, bodySchema); err != nil {
+		return nil, "", err
 	}
 
 	if n := extension(op, extLookup); n != nil {
 		t.Lookup = n.Value
 	}
-	markSensitive(input, t.Sensitive)
-	markSensitive(output, t.Sensitive)
+	markSensitive(input, in.defs, t.Sensitive)
 
+	b, _ := json.Marshal([]any{input, t.Identity})
+	t.shape = string(b)
+
+	// No OutputSchema: a client may drop an answer that doesn't fit it, and
+	// then takes a payment that went through for a failure.
 	t.Def = &mcp.Tool{
 		Name:        name,
 		Description: description(op, method, path),
 		InputSchema: input,
 		Annotations: annotations(op, method),
-	}
-	if output != nil {
-		t.Def.OutputSchema = output
 	}
 	return t, "", nil
 }
@@ -301,13 +336,13 @@ func mergeParams(pathLevel, opLevel []*v3.Parameter) []*v3.Parameter {
 	return append(out, opLevel...)
 }
 
-func paramSchema(p *v3.Parameter) (map[string]any, error) {
+func (in *inliner) param(p *v3.Parameter) (map[string]any, error) {
 	if p.Schema != nil {
-		return inlineSchema(p.Schema)
+		return in.schema(p.Schema)
 	}
 	if p.Content != nil {
 		if mt := jsonMediaType(p.Content); mt != nil {
-			return inlineSchema(mt.Schema)
+			return in.schema(mt.Schema)
 		}
 	}
 	return map[string]any{}, nil
@@ -319,29 +354,56 @@ func jsonMediaType(content *orderedmap.Map[string, *v3.MediaType]) *v3.MediaType
 		return mt
 	}
 	for c := content.First(); c != nil; c = c.Next() {
-		base, _, _ := strings.Cut(c.Key(), ";")
-		base = strings.TrimSpace(base)
-		if base == "application/json" || strings.HasSuffix(base, "+json") {
+		if isJSON(c.Key()) {
 			return c.Value()
 		}
 	}
 	return nil
 }
 
-// outputSchema is the schema of the first 2xx JSON response, if any.
-func outputSchema(op *v3.Operation) (map[string]any, error) {
-	if op.Responses == nil || op.Responses.Codes == nil {
-		return nil, nil
+func isJSON(mediaType string) bool {
+	base, _, _ := strings.Cut(mediaType, ";")
+	base = strings.TrimSpace(base)
+	return base == "application/json" || strings.HasSuffix(base, "+json")
+}
+
+// markResponses marks the sensitive fields of every response, errors
+// included. When a schema can't be read, the whole of every response counts
+// as marked, and its status code is returned.
+func markResponses(doc *v3.Document, op *v3.Operation, out map[string]bool) (unreadable []string) {
+	if op.Responses == nil {
+		return nil
 	}
-	for r := op.Responses.Codes.First(); r != nil; r = r.Next() {
-		if !strings.HasPrefix(r.Key(), "2") || r.Value() == nil || r.Value().Content == nil {
-			continue
+	mark := func(code string, r *v3.Response) {
+		if r == nil || r.Content == nil {
+			return
 		}
-		if mt := jsonMediaType(r.Value().Content); mt != nil && mt.Schema != nil {
-			return inlineSchema(mt.Schema)
+		for c := r.Content.First(); c != nil; c = c.Next() {
+			// Of any type: Spring writes JSON down as "*/*".
+			if c.Value() == nil || c.Value().Schema == nil {
+				continue
+			}
+			in := &inliner{doc: doc}
+			schema, err := in.schema(c.Value().Schema)
+			if err != nil {
+				out[""] = true
+				unreadable = append(unreadable, code)
+				continue
+			}
+			if isSensitive(schema, in.defs) {
+				out[""] = true
+			}
+			markSensitive(schema, in.defs, out)
+			markSensitive(in.defs, in.defs, out)
 		}
 	}
-	return nil, nil
+	if op.Responses.Codes != nil {
+		for r := op.Responses.Codes.First(); r != nil; r = r.Next() {
+			mark(r.Key(), r.Value())
+		}
+	}
+	mark("default", op.Responses.Default)
+	return unreadable
 }
 
 // toolName: x-writgate-name, else the operationId (FastAPI's
@@ -400,31 +462,79 @@ func annotations(op *v3.Operation, method string) *mcp.ToolAnnotations {
 		a.IdempotentHint = true
 	}
 	destructive := true
-	if n := extension(op, extDestructive); n != nil && n.Value == "false" {
+	if n := extension(op, extDestructive); n != nil && strings.EqualFold(n.Value, "false") {
 		destructive = false
 	}
 	a.DestructiveHint = &destructive
 	return a
 }
 
+// isSensitive reports whether the value a schema describes is marked
+// "format: password" or "x-writgate-sensitive: true": on the schema itself,
+// on one of the schemas it combines, or on the items or values it holds.
+// Named properties inside it are left to markSensitive.
+func isSensitive(schema any, defs map[string]any) bool {
+	seen := map[string]bool{}
+	var check func(any) bool
+	check = func(schema any) bool {
+		s, ok := schema.(map[string]any)
+		if !ok {
+			return false
+		}
+		if isMarked(s) {
+			return true
+		}
+		if ref, ok := s["$ref"].(string); ok && !seen[ref] {
+			seen[ref] = true
+			if check(defs[strings.TrimPrefix(ref, "#/$defs/")]) {
+				return true
+			}
+		}
+		for _, k := range []string{"items", "additionalProperties", "unevaluatedProperties", "unevaluatedItems", "contains", "if", "then", "else"} {
+			if check(s[k]) {
+				return true
+			}
+		}
+		for _, k := range []string{"allOf", "anyOf", "oneOf", "prefixItems"} {
+			list, _ := s[k].([]any)
+			if slices.ContainsFunc(list, check) {
+				return true
+			}
+		}
+		if m, ok := s["patternProperties"].(map[string]any); ok {
+			for _, v := range m {
+				if check(v) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return check(schema)
+}
+
+func isMarked(schema map[string]any) bool {
+	return schema["format"] == "password" || strings.EqualFold(fmt.Sprint(schema[extSensitive]), "true")
+}
+
 // markSensitive adds to out the name of every property, at any depth of a
-// schema, that is marked "format: password" or "x-writgate-sensitive: true".
-func markSensitive(schema any, out map[string]bool) {
+// schema, whose value is sensitive.
+func markSensitive(schema any, defs map[string]any, out map[string]bool) {
 	switch s := schema.(type) {
 	case map[string]any:
 		if props, ok := s["properties"].(map[string]any); ok {
 			for name, prop := range props {
-				if pm, ok := prop.(map[string]any); ok && (pm["format"] == "password" || pm[extSensitive] == true) {
+				if isSensitive(prop, defs) {
 					out[name] = true
 				}
 			}
 		}
 		for _, v := range s {
-			markSensitive(v, out)
+			markSensitive(v, defs, out)
 		}
 	case []any:
 		for _, v := range s {
-			markSensitive(v, out)
+			markSensitive(v, defs, out)
 		}
 	}
 }

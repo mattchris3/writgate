@@ -1,16 +1,23 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"slices"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/mattchris3/writgate/internal/audit"
 )
 
 // MCPPath is where the MCP endpoint is served over HTTP.
@@ -31,7 +38,7 @@ const MinHTTPKey = 16
 //
 // The transport is stateless: each request stands alone and gets a JSON
 // response, so any number of instances can sit behind a load balancer. A
-// tool call is cancelled when its HTTP request is.
+// tool call is cancelled when its client hangs up or says so.
 func HTTPHandler(srv *mcp.Server, key string, logger *slog.Logger) (http.Handler, error) {
 	if len(key) < MinHTTPKey {
 		return nil, fmt.Errorf("the HTTP key must be at least %d characters", MinHTTPKey)
@@ -55,6 +62,7 @@ func HTTPHandler(srv *mcp.Server, key string, logger *slog.Logger) (http.Handler
 			PropagateRequestCancellation: true,
 			Logger:                       logger,
 		})
+	h = trackCallers(h)
 	h = auth.RequireBearerToken(verify, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(h)
 	// The Origin check runs first: a cross-site request is refused before
 	// its token is looked at.
@@ -66,4 +74,99 @@ func HTTPHandler(srv *mcp.Server, key string, logger *slog.Logger) (http.Handler
 		_, _ = io.WriteString(w, "ok\n")
 	})
 	return mux, nil
+}
+
+// callerHeader ties a tool call to the HTTP request it came in. The SDK
+// hands a tool the request's headers but, for clients on a protocol before
+// 2026-07-28, not its context, so a client that hangs up goes unnoticed.
+const callerHeader = "X-Writgate-Caller"
+
+// maxPeek is the largest message read to learn its id.
+const maxPeek = 4 << 20
+
+// waiting is an HTTP request being answered.
+type waiting struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	call   string // the JSON-RPC id of a tool call, as it was sent
+	host   string // the client's address
+	agent  string // and its User-Agent
+}
+
+var callers sync.Map // callerHeader's value to *waiting
+
+func trackCallers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		me := &waiting{ctx: ctx, cancel: cancel, host: host, agent: r.UserAgent()}
+
+		data, err := io.ReadAll(io.LimitReader(r.Body, maxPeek))
+		body := r.Body
+		r = r.Clone(r.Context())
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(data), body), body}
+		var msg struct {
+			Method string          `json:"method"`
+			ID     json.RawMessage `json:"id"`
+			Params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			} `json:"params"`
+		}
+		if err == nil && json.Unmarshal(data, &msg) == nil {
+			switch msg.Method {
+			case "tools/call":
+				me.call = string(msg.ID)
+			case "notifications/cancelled":
+				cancelCall(string(msg.Params.RequestID), me)
+			}
+		}
+
+		id := audit.NewCallID()
+		callers.Store(id, me)
+		defer callers.Delete(id)
+		r.Header.Set(callerHeader, id) // over whatever the client sent
+		next.ServeHTTP(w, r)
+	})
+}
+
+// cancelCall acts on MCP's notifications/cancelled, which arrives as a
+// request of its own, so the stateless SDK can't tell what it is about.
+// Clients number their calls 1, 2, 3, so two behind one proxy can use the
+// same id. Then nothing is cancelled: it could be the other one's refund.
+func cancelCall(id string, by *waiting) {
+	var found []*waiting
+	callers.Range(func(_, v any) bool {
+		if c := v.(*waiting); id != "" && c.call == id && c.host == by.host {
+			found = append(found, c)
+		}
+		return true
+	})
+	if len(found) > 1 {
+		found = slices.DeleteFunc(found, func(c *waiting) bool { return c.agent != by.agent })
+	}
+	if len(found) == 1 {
+		found[0].cancel()
+	}
+}
+
+// caller returns a context that is done when the client of a call that came
+// over HTTP has stopped waiting, or nil over stdio.
+func caller(req *mcp.CallToolRequest) context.Context {
+	if req.Extra == nil {
+		return nil
+	}
+	id := req.Extra.Header.Get(callerHeader)
+	if id == "" {
+		return nil
+	}
+	if ctx, ok := callers.Load(id); ok {
+		return ctx.(*waiting).ctx
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	return gone
 }

@@ -5,20 +5,26 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/mattchris3/writgate/internal/audit"
 	"github.com/mattchris3/writgate/internal/openapi"
 	"github.com/mattchris3/writgate/internal/policy"
+	"github.com/mattchris3/writgate/internal/recovery"
 	"github.com/mattchris3/writgate/internal/tools"
 	"github.com/mattchris3/writgate/internal/upstream"
 )
@@ -27,9 +33,11 @@ const apiKey = "sk_test_upstream_key"
 
 // audited is a writgate server with an audit log, in front of a fake API.
 type audited struct {
+	log     *audit.Log
 	session *mcp.ClientSession
 	srv     *mcp.Server
-	path    string // the audit log file
+	server  *httptest.Server // the fake API
+	path    string           // the audit log file
 	api     func(w http.ResponseWriter, r *http.Request)
 	mu      sync.Mutex
 	seen    []string // "METHOD url body" of each request the API received
@@ -39,6 +47,14 @@ type auditOpts struct {
 	spec       string
 	sink       func(audit.Sink) audit.Sink // wraps the file sink, to inject failures
 	unresolved []audit.Record
+	found      []audit.Found
+	spent      []audit.Record
+	path       string // an existing log to go on with
+	settle     time.Duration
+	perMinute  int
+	notice     time.Duration
+	stop       context.Context
+	logs       io.Writer // what writgate says about itself
 }
 
 func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
@@ -55,7 +71,13 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 		t.Fatal(err)
 	}
 
-	a := &audited{path: filepath.Join(t.TempDir(), "audit.jsonl")}
+	if o.logs == nil {
+		o.logs = io.Discard
+	}
+	if o.path == "" {
+		o.path = filepath.Join(t.TempDir(), "audit.jsonl")
+	}
+	a := &audited{path: o.path}
 	a.setAPI(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"re_1","amount":500}`)
@@ -69,6 +91,7 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 		respond(w, r)
 	}))
 	t.Cleanup(api.Close)
+	a.server = api
 	client, err := upstream.New(api.URL, upstream.Options{APIKey: apiKey})
 	if err != nil {
 		t.Fatal(err)
@@ -86,9 +109,11 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	if err != nil {
 		t.Fatal(err)
 	}
+	a.log = log
 	t.Cleanup(func() { _ = log.Close() })
 
-	srv, err := New(Config{Name: "writgate", Version: "test", Tools: ts, Client: client, Policy: p, Audit: log, Secrets: []string{apiKey}, Unresolved: o.unresolved})
+	srv, err := New(Config{Name: "writgate", Version: "test", Tools: ts, Client: client, Policy: p, Audit: log, Secrets: []string{apiKey}, Unresolved: o.unresolved, Found: o.found, Spent: o.spent, SettleAfter: o.settle, CallsPerMinute: o.perMinute,
+		NoticeFor: o.notice, Stop: o.stop, Logger: slog.New(slog.NewTextHandler(o.logs, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,32 +458,103 @@ func noResponse(w http.ResponseWriter, _ *http.Request) {
 	_ = conn.Close()
 }
 
+// writes counts the requests the API received that could change something.
+func (a *audited) writes() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, s := range a.seen {
+		if !strings.HasPrefix(s, "GET ") {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *audited) refund(t *testing.T, key string, more map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	args := map[string]any{"charge_id": "ch_1", "Idempotency-Key": key}
+	maps.Copy(args, more)
+	return a.call(t, "create_refund", args)
+}
+
+// verified checks the chain and returns how many calls are still unknown.
+func (a *audited) verified(t *testing.T) int {
+	t.Helper()
+	rep, err := audit.Verify(strings.NewReader(a.raw(t)), nil)
+	if err != nil || !rep.OK() {
+		t.Fatalf("verify: %+v, %v", rep, err)
+	}
+	return len(rep.Unknown)
+}
+
+// api answers writes with write, and lookups with a list of the refunds
+// that have the given keys.
+func api(write http.HandlerFunc, applied ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			write(w, r)
+			return
+		}
+		data := []map[string]any{}
+		if key := r.URL.Query().Get("idempotency_key"); slices.Contains(applied, key) {
+			data = append(data, map[string]any{"id": "re_of_" + key, "idempotency_key": key})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "has_more": false})
+	}
+}
+
+// blockedBy reports whether a call was refused because of an unresolved one
+// with the given key, which is still safe to use.
+func blockedBy(res *mcp.CallToolResult, key string) bool {
+	return strings.Contains(text(res), "has an unknown result") && strings.Contains(text(res), "Retry with the same Idempotency-Key ("+key+")")
+}
+
+func created(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusCreated)
+	_, _ = io.WriteString(w, `{"id":"re_1","amount":500}`)
+}
+
+func status(code int) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(code) }
+}
+
 // An agent that gets "result unknown" must not be able to refund twice by
-// trying again with a fresh key.
+// trying again with a fresh key, however it words the second try.
 func TestUnresolvedCallBlocksTheSameActionUnderANewKey(t *testing.T) {
 	a := startAudited(t, demo, auditOpts{})
-	ok := func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"id":"re_1","amount":500}`) }
 	a.setAPI(noResponse)
-	refund := func(key string, amount int) *mcp.CallToolResult {
-		return a.call(t, "create_refund", map[string]any{"charge_id": "ch_1", "amount": amount, "Idempotency-Key": key})
-	}
-	if res := refund("refund-1", 500); !strings.Contains(text(res), "result is unknown") {
+	amount := map[string]any{"amount": 1250}
+	if res := a.refund(t, "refund-1", amount); !strings.Contains(text(res), "result is unknown") {
 		t.Fatalf("first call: %s", text(res))
 	}
-	a.setAPI(ok)
-
-	// Same action, new key: refused, and written down.
-	res := refund("refund-2", 500)
-	if text(res) != UnresolvedMessage("create_refund", "refund-1") || a.hits() != 1 {
-		t.Fatalf("new key: %s (upstream hits %d)", text(res), a.hits())
+	// The API is back and has nothing under refund-1. It is too early to
+	// believe that, so the refund stays unresolved.
+	a.setAPI(api(created))
+	for name, more := range map[string]map[string]any{
+		"the same":            amount,
+		"1250.0":              {"amount": json.RawMessage("1250.0")},
+		"1.25e3":              {"amount": json.RawMessage("1.25e3")},
+		"a reason added":      {"amount": 1250, "reason": "duplicate"},
+		"the amount left out": nil,
+		"another amount":      {"amount": 300},
+	} {
+		if res := a.refund(t, "refund-2", more); !blockedBy(res, "refund-1") || a.writes() != 1 {
+			t.Fatalf("%s: %s (writes %d)", name, text(res), a.writes())
+		}
+	}
+	if res := a.call(t, "create_refund", map[string]any{"charge_id": "ch_1", "amount": 1250}); !res.IsError || a.writes() != 1 {
+		t.Errorf("no key: %s (writes %d)", text(res), a.writes())
 	}
 	recs := a.records(t)
-	if last := recs[len(recs)-1]; last.Type != "denied" || last.Rule != "unresolved call: record 1" || last.Request != nil {
-		t.Errorf("record = %+v", last)
+	for _, r := range recs {
+		if r.Type == "denied" && (r.Rule != "unresolved call: record 1" || r.Request != nil) {
+			t.Errorf("record = %+v", r)
+		}
 	}
-	// A different refund is not held up, nor is a read.
-	if res := refund("refund-3", 300); res.IsError {
-		t.Errorf("a different amount was refused: %s", text(res))
+	// Another charge is not held up, nor is a read.
+	if res := a.refund(t, "refund-3", map[string]any{"charge_id": "ch_2"}); res.IsError {
+		t.Errorf("a refund on another charge was refused: %s", text(res))
 	}
 	if res := a.call(t, "list_charges", nil); res.IsError {
 		t.Errorf("a read was refused: %s", text(res))
@@ -466,7 +562,7 @@ func TestUnresolvedCallBlocksTheSameActionUnderANewKey(t *testing.T) {
 
 	// The same key is the safe retry. Once the API accepts it, the first
 	// attempt is settled and the action is free again.
-	if res := refund("refund-1", 500); res.IsError {
+	if res := a.refund(t, "refund-1", amount); res.IsError {
 		t.Fatalf("retry with the same key: %s", text(res))
 	}
 	recs = a.records(t)
@@ -474,30 +570,388 @@ func TestUnresolvedCallBlocksTheSameActionUnderANewKey(t *testing.T) {
 	if last.Type != "recovered" || last.IntentSeq != 1 || last.Result != "applied" || last.CallID != recs[0].CallID {
 		t.Errorf("record = %+v", last)
 	}
-	if res := refund("refund-4", 500); res.IsError {
+	if res := a.refund(t, "refund-4", amount); res.IsError {
 		t.Errorf("after settling, a new key was still refused: %s", text(res))
 	}
-
-	f, _ := os.Open(a.path)
-	defer func() { _ = f.Close() }()
-	if rep, err := audit.Verify(f, nil); err != nil || !rep.OK() || len(rep.Unknown) != 0 {
-		t.Errorf("verify: %+v, %v", rep, err)
+	if n := a.verified(t); n != 0 {
+		t.Errorf("%d calls still unknown", n)
 	}
 }
 
-// Calls left unknown by an earlier run block the same way.
+// Calls left unknown by an earlier run block the same way, each of them.
 func TestUnresolvedCallsFromTheLogBlock(t *testing.T) {
-	old := audit.Record{
-		Seq: 7, Type: audit.TypeIntent, CallID: "old-call", Tool: "create_refund",
-		Arguments: json.RawMessage(`{"Idempotency-Key":"refund-old","amount":500,"charge_id":"ch_1"}`),
-		Request:   &audit.Request{Method: "POST", URL: "http://x/charges/ch_1/refunds", IdempotencyKey: "refund-old"},
+	old := func(seq uint64, key string) audit.Record {
+		return audit.Record{
+			Seq: seq, Type: audit.TypeIntent, CallID: "call-" + key, Tool: "create_refund", Time: time.Now().UTC().Format(time.RFC3339),
+			Arguments: json.RawMessage(`{"Idempotency-Key":"` + key + `","amount":500,"charge_id":"ch_1"}`),
+			Request:   &audit.Request{Method: "POST", URL: "http://x/charges/ch_1/refunds", IdempotencyKey: key},
+		}
 	}
-	a := startAudited(t, demo, auditOpts{unresolved: []audit.Record{old}})
-	res := a.call(t, "create_refund", map[string]any{"amount": 500, "charge_id": "ch_1", "Idempotency-Key": "refund-new"})
-	if text(res) != UnresolvedMessage("create_refund", "refund-old") || a.hits() != 0 {
-		t.Errorf("result = %s (upstream hits %d)", text(res), a.hits())
+	a := startAudited(t, demo, auditOpts{unresolved: []audit.Record{old(7, "old-1"), old(9, "old-2")}})
+	a.setAPI(api(created))
+	if res := a.refund(t, "refund-new", nil); !blockedBy(res, "old-1") || a.writes() != 0 {
+		t.Errorf("result = %s (writes %d)", text(res), a.writes())
 	}
-	if res := a.call(t, "create_refund", map[string]any{"amount": 500, "charge_id": "ch_2", "Idempotency-Key": "refund-new"}); res.IsError {
+	if res := a.refund(t, "old-1", nil); !blockedBy(res, "old-2") || a.writes() != 0 {
+		t.Errorf("the key of one of two: %s (writes %d)", text(res), a.writes())
+	}
+	if res := a.refund(t, "refund-new", map[string]any{"charge_id": "ch_2"}); res.IsError {
 		t.Errorf("a refund on another charge was refused: %s", text(res))
+	}
+}
+
+// A 5xx or 408 can come after the refund was made: a gateway that gave up
+// waiting, or an API that failed on its way out.
+func TestAnUncertainStatusCountsAsUnknown(t *testing.T) {
+	for _, code := range []int{408, 500, 502, 503, 504, 599} {
+		a := startAudited(t, demo, auditOpts{})
+		a.setAPI(api(status(code)))
+		if res := a.refund(t, "refund-1", nil); !res.IsError || !strings.Contains(text(res), "The result is unknown") {
+			t.Errorf("%d: %s", code, text(res))
+		}
+		out := a.records(t)[1]
+		if out.Result != "unknown" || out.Response == nil || out.Response.Status != code || out.Error == "" || a.verified(t) != 1 {
+			t.Errorf("%d: outcome = %+v", code, out)
+		}
+		a.setAPI(api(created))
+		if res := a.refund(t, "refund-2", nil); !blockedBy(res, "refund-1") || a.writes() != 1 {
+			t.Errorf("%d: new key: %s (writes %d)", code, text(res), a.writes())
+		}
+		if res := a.refund(t, "refund-1", nil); res.IsError || a.verified(t) != 0 {
+			t.Errorf("%d: same key: %s", code, text(res))
+		}
+	}
+	// A clear refusal by the API leaves the agent free to try something else.
+	for _, code := range []int{400, 402, 409, 422, 429} {
+		a := startAudited(t, demo, auditOpts{})
+		a.setAPI(api(status(code)))
+		a.refund(t, "refund-1", nil)
+		a.refund(t, "refund-2", nil)
+		if a.writes() != 2 || a.verified(t) != 0 {
+			t.Errorf("%d: writes = %d", code, a.writes())
+		}
+	}
+	// A failed read is just a failed read.
+	a := startAudited(t, demo, auditOpts{})
+	a.setAPI(status(500))
+	a.call(t, "list_charges", nil)
+	if out := a.records(t)[1]; out.Result != "completed" {
+		t.Errorf("read: outcome = %+v", out)
+	}
+}
+
+// A retry under a new key asks the API about the first attempt, so nobody
+// has to restart writgate to settle it.
+func TestARetrySettlesTheEarlierAttempt(t *testing.T) {
+	t.Run("it happened", func(t *testing.T) {
+		a := startAudited(t, demo, auditOpts{})
+		a.setAPI(api(status(504), "refund-1"))
+		a.refund(t, "refund-1", nil)
+		if res := a.refund(t, "refund-2", nil); !strings.Contains(text(res), "did reach the API: the API has re_of_refund-1") || a.writes() != 1 {
+			t.Fatalf("result = %s (writes %d)", text(res), a.writes())
+		}
+		if a.verified(t) != 0 {
+			t.Error("the first attempt is still unknown")
+		}
+		// A retry sent at the same moment gets the same answer.
+		if res := a.refund(t, "refund-2", nil); !strings.Contains(text(res), "did reach the API") {
+			t.Errorf("a second retry: %s", text(res))
+		}
+		_ = a.log.Close()
+		a = restart(t, a) // told a while ago
+		a.setAPI(api(created))
+		if res := a.refund(t, "refund-3", nil); res.IsError {
+			t.Errorf("a refund meant on purpose was refused: %s", text(res))
+		}
+	})
+	t.Run("it didn't", func(t *testing.T) {
+		a := startAudited(t, demo, auditOpts{settle: -1})
+		a.setAPI(api(status(504)))
+		a.refund(t, "refund-1", nil)
+		a.setAPI(api(created))
+		if res := a.refund(t, "refund-2", nil); res.IsError || a.writes() != 2 || a.verified(t) != 0 {
+			t.Errorf("result = %s (writes %d)", text(res), a.writes())
+		}
+	})
+}
+
+func TestTheSameActionIsNotSentTwiceAtOnce(t *testing.T) {
+	a := startAudited(t, demo, auditOpts{})
+	arrived, answer := make(chan struct{}, 10), make(chan struct{})
+	a.setAPI(api(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-answer
+		created(w, r)
+	}))
+	send := func(key string) <-chan *mcp.CallToolResult {
+		out := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			res, _ := a.session.CallTool(context.Background(), &mcp.CallToolParams{Name: "create_refund",
+				Arguments: map[string]any{"charge_id": "ch_1", "Idempotency-Key": key}})
+			out <- res
+		}()
+		return out
+	}
+	first := send("refund-1")
+	<-arrived
+	if res := a.refund(t, "refund-2", map[string]any{"amount": 1250}); text(res) != InProgressMessage("create_refund", "refund-1") {
+		t.Errorf("new key: %s", text(res))
+	}
+	same := send("refund-1") // the API applies one key once
+	<-arrived
+	if res := a.refund(t, "refund-2", nil); !res.IsError {
+		t.Errorf("new key while two are on their way: %s", text(res))
+	}
+	close(answer)
+	if res := <-first; res == nil || res.IsError {
+		t.Errorf("first call: %+v", res)
+	}
+	<-same
+	if a.writes() != 2 {
+		t.Errorf("writes = %d", a.writes())
+	}
+	if res := a.refund(t, "refund-2", nil); res.IsError {
+		t.Errorf("after the first was answered: %s", text(res))
+	}
+	if n := len(a.records(t)); a.verified(t) != 0 || n != 8 {
+		t.Errorf("%d records:\n%s", n, a.raw(t))
+	}
+}
+
+// Many at once, for the race detector: one refund goes out.
+func TestAFloodOfTheSameActionSendsOne(t *testing.T) {
+	a := startAudited(t, demo, auditOpts{})
+	a.setAPI(api(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		noResponse(w, r)
+	}))
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			_, _ = a.session.CallTool(context.Background(), &mcp.CallToolParams{Name: "create_refund",
+				Arguments: map[string]any{"charge_id": "ch_1", "Idempotency-Key": fmt.Sprintf("refund-%d", i)}})
+		})
+	}
+	wg.Wait()
+	if a.writes() != 1 {
+		t.Errorf("writes = %d, want 1", a.writes())
+	}
+	a.verified(t)
+}
+
+// Doing a DELETE twice does nothing more, so one that failed can be tried
+// again, and the second answer settles the first.
+func TestAFailedDeleteCanBeRepeated(t *testing.T) {
+	a := startAudited(t, &policy.Policy{Allow: []string{"*"}}, auditOpts{})
+	a.setAPI(status(500))
+	a.call(t, "cancel_refund", map[string]any{"refund_id": "re_1"})
+	if a.verified(t) != 1 {
+		t.Error("a 500 to a DELETE should be unknown")
+	}
+	a.setAPI(status(204))
+	if res := a.call(t, "cancel_refund", map[string]any{"refund_id": "re_1"}); res.IsError || a.verified(t) != 0 {
+		t.Errorf("second DELETE: %s, log:\n%s", text(res), a.raw(t))
+	}
+}
+
+func TestOversizedCallsLeaveSmallRecords(t *testing.T) {
+	a := startAudited(t, demo, auditOpts{})
+	big := strings.Repeat("A", 1<<20)
+	a.call(t, "cancel_refund", map[string]any{"refund_id": big})                    // denied
+	a.call(t, "get_charge", map[string]any{"charge_id": big})                       // too long to send
+	a.refund(t, "refund-1", map[string]any{"amount": big})                          // invalid
+	a.refund(t, "refund-1", map[string]any{big: 1})                                 // an unknown field
+	a.refund(t, big, nil)                                                           // the key
+	_, _ = a.session.CallTool(context.Background(), &mcp.CallToolParams{Name: big}) // an unknown tool
+	if a.hits() != 0 {
+		t.Errorf("upstream hits = %d", a.hits())
+	}
+	for _, r := range a.records(t) {
+		line, _ := json.Marshal(r)
+		if len(line) > audit.MaxArguments+audit.MaxText+1024 {
+			t.Errorf("record %d (%s) is %d bytes: %.200s", r.Seq, r.Type, len(line), line)
+		}
+	}
+}
+
+func TestCallsOverTheLimitAreRefusedAndRecordedOnce(t *testing.T) {
+	a := startAudited(t, demo, auditOpts{perMinute: 12})
+	refused := 0
+	for range 50 {
+		if res := a.call(t, "cancel_refund", map[string]any{"refund_id": "re_1"}); text(res) == LimitedMessage {
+			refused++
+		}
+	}
+	if refused != 38 {
+		t.Errorf("refused = %d of 50", refused)
+	}
+	over := 0
+	for _, r := range a.records(t) {
+		if r.Rule == "over the limit of 12 calls a minute" {
+			over++
+		}
+	}
+	if over != 1 || len(a.records(t)) != 13 {
+		t.Errorf("%d records over the limit, %d in all", over, len(a.records(t)))
+	}
+}
+
+func TestActionComparesByValue(t *testing.T) {
+	doc, err := openapi.LoadFile("../../examples/payments-api/openapi.json", openapi.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _, err := tools.Build(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(ts, func(tl *tools.Tool) bool { return tl.Name() == "create_charge" })
+	act := func(amount string) string {
+		return ts[i].Action([]byte(`{"customer_id":"cus_1","Idempotency-Key":"k` + strings.Trim(amount, `"`) + `","amount":` + amount + `}`)).String()
+	}
+	for _, same := range []string{"1250.0", "1.25e3", "125000e-2", "12.5E+2", `"1250"`, `"1250.00"`, `"1.25e3"`, `"+1250.0"`, `"1250 "`, `"01250.00"`} {
+		if act(same) != act("1250") {
+			t.Errorf("%s and 1250 differ: %s", same, act(same))
+		}
+	}
+	for _, other := range []string{"1251", "-1250", "1250.0000000000000000001", "0", "1e999999999", "1e-9000000", "12345678901234567890", `"01250"`, `"1,250"`} {
+		if act(other) == act("1250") {
+			t.Errorf("%s and 1250 are the same", other)
+		}
+	}
+	if act("12345678901234567890") == act("12345678901234567891") {
+		t.Error("two large amounts are the same")
+	}
+}
+
+// restart serves the same log again, the way serve does: what recovery
+// finds is settled first, and what no agent was told is passed on. It is as
+// if the minute a notice lasts had passed.
+func restart(t *testing.T, a *audited) *audited {
+	t.Helper()
+	found, spent, err := recovery.History(a.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := recovery.Pending(a.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := startAudited(t, demo, auditOpts{path: a.path, unresolved: pending, found: found, spent: spent, notice: -1})
+	return b
+}
+
+// Recovery at startup can find the refund the agent was told is unknown.
+// The agent must hear that before a second refund under a new key goes out.
+func TestARefundFoundAfterARestartIsReportedOnce(t *testing.T) {
+	const detail = "the API has re_1 for this Idempotency-Key"
+	lost := func(t *testing.T) *audited {
+		a := startAudited(t, demo, auditOpts{})
+		a.setAPI(noResponse)
+		a.refund(t, "refund-1", nil)
+		// What `audit recover` or a restart writes.
+		if _, err := a.log.Append(&audit.Record{Type: audit.TypeRecovered, CallID: a.records(t)[0].CallID, IntentSeq: 1, Tool: "create_refund",
+			Request: &audit.Request{Method: "GET", URL: "http://x"}, Result: audit.ResultApplied, Error: detail}, true); err != nil {
+			t.Fatal(err)
+		}
+		_ = a.log.Close()
+		return a
+	}
+	t.Run("a new key", func(t *testing.T) {
+		a := restart(t, lost(t))
+		a.setAPI(api(created))
+		// Told once, then free: the second refund may be meant.
+		if res := a.refund(t, "refund-2", nil); text(res) != AppliedMessage("create_refund", "refund-1", detail) || a.writes() != 0 {
+			t.Fatalf("result = %s (writes %d)", text(res), a.writes())
+		}
+		_ = a.log.Close()
+		// The minute the notice lasts goes on after a restart...
+		found, spent, err := recovery.History(a.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a = startAudited(t, demo, auditOpts{path: a.path, found: found, spent: spent})
+		if res := a.refund(t, "refund-3", nil); !strings.Contains(text(res), "did reach the API") {
+			t.Errorf("right after a restart: %s", text(res))
+		}
+		_ = a.log.Close()
+		// ...and a later one doesn't tell it again.
+		a = restart(t, a)
+		a.setAPI(api(created))
+		if res := a.refund(t, "refund-3", nil); res.IsError || a.writes() != 1 {
+			t.Errorf("after being told: %s (writes %d)", text(res), a.writes())
+		}
+	})
+	t.Run("the same key", func(t *testing.T) {
+		a := restart(t, lost(t))
+		a.setAPI(api(created))
+		// The API may have forgotten the key, so this is refused for good.
+		for range 2 {
+			if res := a.refund(t, "refund-1", nil); text(res) != AppliedMessage("create_refund", "refund-1", detail) {
+				t.Fatalf("result = %s", text(res))
+			}
+			a.verified(t)
+			_ = a.log.Close()
+			a = restart(t, a)
+			a.setAPI(api(created))
+		}
+		if res := a.refund(t, "refund-2", nil); res.IsError || a.writes() != 1 {
+			t.Errorf("the agent knew, and was still refused: %s", text(res))
+		}
+	})
+	t.Run("the same key on another charge", func(t *testing.T) {
+		a := restart(t, lost(t))
+		a.setAPI(api(created))
+		if res := a.refund(t, "refund-1", map[string]any{"charge_id": "ch_2"}); text(res) != KeyUsedMessage("create_refund", "refund-1", false) || a.writes() != 0 {
+			t.Fatalf("result = %s", text(res))
+		}
+		_ = a.log.Close()
+		a = restart(t, a)
+		if res := a.refund(t, "refund-2", nil); text(res) != AppliedMessage("create_refund", "refund-1", detail) {
+			t.Errorf("nobody was told about ch_1: %s", text(res))
+		}
+	})
+}
+
+// A key marked sensitive is "[redacted]" in the log. Two different ones
+// must not be taken for the same key.
+func TestRedactedKeysAreNotTheSameKey(t *testing.T) {
+	a := startAudited(t, demo, auditOpts{unresolved: []audit.Record{{
+		Seq: 7, Type: audit.TypeIntent, CallID: "old", Tool: "create_refund", Time: "2026-01-01T00:00:00Z",
+		Arguments: json.RawMessage(`{"Idempotency-Key":"[redacted]","charge_id":"ch_1"}`),
+		Request:   &audit.Request{Method: "POST", URL: "http://x/charges/ch_1/refunds", IdempotencyKey: audit.Marker},
+	}}})
+	a.setAPI(api(created))
+	if res := a.refund(t, audit.Marker, nil); !res.IsError || a.writes() != 0 {
+		t.Errorf("result = %s (writes %d)", text(res), a.writes())
+	}
+	// In memory the real keys are compared.
+	a.setAPI(noResponse)
+	other := map[string]any{"charge_id": "ch_2"}
+	a.refund(t, "key-"+apiKey, other)
+	a.setAPI(api(created))
+	if res := a.refund(t, "key2-"+apiKey, other); !res.IsError || strings.Contains(text(res), apiKey) || a.writes() != 1 {
+		t.Errorf("another key: %s (writes %d)", text(res), a.writes())
+	}
+	if res := a.refund(t, "key-"+apiKey, other); res.IsError {
+		t.Errorf("the same key: %s", text(res))
+	}
+}
+
+// Without field names nothing says which part of the text is a secret.
+func TestUnreadableArgumentsAreNotLogged(t *testing.T) {
+	a := startAudited(t, demo, auditOpts{})
+	for _, tool := range []string{"create_refund", "cancel_refund"} { // served, denied
+		for _, raw := range []string{`"{\"pass\":\"hunter2hunter2\"}"`, `["hunter2hunter2"]`, `"hunter2hunter2"`} {
+			_, _ = a.session.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: json.RawMessage(raw)})
+		}
+	}
+	log := a.raw(t)
+	if strings.Contains(log, "hunter2") || strings.Count(log, "[unreadable: ") != 6 || a.hits() != 0 {
+		t.Errorf("log = %s", log)
+	}
+	_, _ = a.session.CallTool(context.Background(), &mcp.CallToolParams{Name: "tool-" + apiKey})
+	if log := a.raw(t); strings.Contains(log, apiKey) {
+		t.Errorf("log = %s", log)
 	}
 }

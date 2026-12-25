@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -100,6 +101,10 @@ func Parse(data []byte) (*Policy, error) {
 		msg := unknownField.ReplaceAllString(err.Error(), `unknown key "$1": expected allow or deny`)
 		return nil, errors.New(strings.TrimPrefix(msg, "yaml: "))
 	}
+	// A second document would be ignored, and its deny list with it.
+	if err := dec.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
+		return nil, errors.New(`more than one YAML document: put every rule in one, with no "---" between them`)
+	}
 	if f.Allow == nil {
 		return nil, errors.New(`no "allow" list: nothing is allowed unless a rule allows it`)
 	}
@@ -120,6 +125,28 @@ func checkRules(list string, rules []string) error {
 			return fmt.Errorf("%s rule %q: use a tool name, with * as a wildcard, or the group %s or %s",
 				list, rule, GroupReadOnly, GroupDestructive)
 		}
+	}
+	return nil
+}
+
+// Check reports the rules that match none of the tools. Such a rule is most
+// likely a typo, and a misspelled deny rule would leave its tool allowed.
+// The groups may match nothing: an API can have no writes.
+func Check[T Tool](p *Policy, tools []T) error {
+	var unused []string
+	find := func(list string, rules []string) {
+		for _, rule := range rules {
+			if rule == GroupReadOnly || rule == GroupDestructive ||
+				slices.ContainsFunc(tools, func(t T) bool { return applies(rule, t) }) {
+				continue
+			}
+			unused = append(unused, fmt.Sprintf("%s rule %q", list, rule))
+		}
+	}
+	find("allow", p.Allow)
+	find("deny", p.Deny)
+	if len(unused) > 0 {
+		return fmt.Errorf("%s: no tool has that name (`writgate tools SPEC` lists them)", strings.Join(unused, ", "))
 	}
 	return nil
 }

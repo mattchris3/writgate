@@ -11,11 +11,14 @@ package upstream
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,14 +26,19 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/mattchris3/writgate/internal/secret"
 	"github.com/mattchris3/writgate/internal/tools"
 )
 
 // MaxResponseBytes caps how much of an upstream response is read.
 const MaxResponseBytes = 10 << 20
 
-// IdempotencyHeader is the header recovery uses to find a call's result.
-const IdempotencyHeader = "Idempotency-Key"
+// The longest URL and header value sent. Servers commonly refuse anything
+// longer, and both are written to the audit log whole.
+const (
+	MaxURL    = 16 << 10
+	MaxHeader = 8 << 10
+)
 
 // Client sends tool calls to one upstream API.
 type Client struct {
@@ -62,6 +70,9 @@ func New(baseURL string, opts Options) (*Client, error) {
 	}
 	if u.User != nil {
 		return nil, errors.New("upstream URL must not contain credentials; set the API key in the environment")
+	}
+	if strings.ContainsFunc(opts.APIKey, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) {
+		return nil, errors.New("the upstream API key holds a space, a line break or another character that can't be sent in a header")
 	}
 	u.Path = strings.TrimSuffix(u.Path, "/")
 	u.RawQuery, u.Fragment = "", ""
@@ -99,6 +110,7 @@ type Prepared struct {
 	Header         http.Header
 	Body           []byte // nil when there is no body
 	IdempotencyKey string // empty when the call has none
+	SafeKey        string // IdempotencyKey, or Redacted when it is sensitive
 }
 
 // Call is the whole call for a server with no audit log: Prepare, Send, Result.
@@ -108,7 +120,7 @@ func (c *Client) Call(ctx context.Context, t *tools.Tool, rawArgs json.RawMessag
 		return errRes
 	}
 	resp, err := c.Send(ctx, p)
-	return Result(p, resp, err)
+	return c.Result(p, resp, err)
 }
 
 // Prepare validates the arguments against the tool's input schema and
@@ -146,6 +158,9 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 		}
 		switch arg.In {
 		case tools.InPath:
+			if err := checkSegment(scalar(v)); err != nil {
+				return nil, errorResult("Invalid arguments, request not sent: %s %v", name, err)
+			}
 			seg := url.PathEscape(scalar(v))
 			path = strings.ReplaceAll(path, "{"+arg.Name+"}", seg)
 			if t.Sensitive[name] {
@@ -166,6 +181,12 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 				}
 			}
 		case tools.InHeader:
+			if len(scalar(v)) > MaxHeader {
+				return nil, errorResult("Invalid arguments, request not sent: %s is longer than %d bytes", name, MaxHeader)
+			}
+			if err := checkHeader(scalar(v)); err != nil {
+				return nil, errorResult("Invalid arguments, request not sent: %s %v", name, err)
+			}
 			header.Set(arg.Name, scalar(v))
 		case tools.InBodyField:
 			fields[arg.Name] = v
@@ -200,6 +221,15 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 		safe += "?" + strings.ReplaceAll(safeQuery.Encode(), url.QueryEscape(Redacted), Redacted)
 	}
 
+	if len(full) > MaxURL {
+		return nil, errorResult("Invalid arguments, request not sent: the URL would be longer than %d bytes", MaxURL)
+	}
+
+	key, hidden := t.Key(exact)
+	safeKey := key
+	if hidden {
+		safeKey = Redacted
+	}
 	return &Prepared{
 		Tool:           t,
 		Args:           args,
@@ -209,9 +239,72 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 		SafeURL:        safe,
 		Header:         header,
 		Body:           body,
-		IdempotencyKey: header.Get(IdempotencyHeader),
+		IdempotencyKey: key,
+		SafeKey:        safeKey,
 	}, nil
 }
+
+// checkSegment refuses a path argument that could lead the request to a
+// different operation than the one the policy allowed. The argument is
+// escaped before it is sent, but many servers decode "%2F" back to "/"
+// before they pick a route, and proxies resolve "..". So a value must stay
+// one segment however often it is decoded.
+func checkSegment(v string) error {
+	for {
+		if strings.ContainsAny(v, `/\`) {
+			return errors.New(`must not contain "/" or "\"`)
+		}
+		if strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return errors.New("must not contain control characters")
+		}
+		// Some servers drop everything from ";" on before resolving "..".
+		head, _, _ := strings.Cut(v, ";")
+		if head = strings.TrimSpace(head); head == "" || isDots(head) {
+			return errors.New(`must not be empty, "." or ".."`)
+		}
+		decoded := unescape(v)
+		if decoded == v {
+			return nil
+		}
+		v = decoded
+	}
+}
+
+// unescape decodes every "%xx" and leaves a broken one as it is, the way
+// lenient servers do.
+func unescape(v string) string {
+	var out strings.Builder
+	for i := 0; i < len(v); i++ {
+		if v[i] == '%' && i+2 < len(v) {
+			if b, err := strconv.ParseUint(v[i+1:i+3], 16, 8); err == nil {
+				out.WriteByte(byte(b))
+				i += 2
+				continue
+			}
+		}
+		out.WriteByte(v[i])
+	}
+	return out.String()
+}
+
+// checkHeader refuses a value that would not arrive as given. HTTP drops
+// spaces at the ends, and servers disagree on how to read letters outside
+// ASCII, so recovery would look for another key than the API stored.
+// Control characters can't be sent at all.
+func checkHeader(v string) error {
+	if strings.Trim(v, " \t") != v {
+		return errors.New("must not start or end with a space")
+	}
+	if strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }) {
+		return errors.New("must not contain control characters")
+	}
+	if strings.ContainsFunc(v, func(r rune) bool { return r > 0x7f }) {
+		return errors.New("must contain only ASCII characters, because it is sent in a header")
+	}
+	return nil
+}
+
+func isDots(s string) bool { return s == "." || s == ".." }
 
 // Response is what came back from the upstream API.
 type Response struct {
@@ -242,9 +335,19 @@ func (c *Client) Send(ctx context.Context, p *Prepared) (*Response, error) {
 		req.Header.Set("User-Agent", c.agent)
 	}
 
+	connected := false
+	req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected = true }}))
 	start := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
+		// Go may have encoded the address again. As it was given, the
+		// caller can find it in the text and swap in SafeURL.
+		if ue := (*url.Error)(nil); errors.As(err, &ue) {
+			ue.URL = p.URL
+		}
+		if !connected {
+			return nil, &NotSentError{err}
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -259,11 +362,68 @@ func (c *Client) Send(ctx context.Context, p *Prepared) (*Response, error) {
 	return r, nil
 }
 
-// Result maps an upstream response, or the error from Send, to a tool result.
-func Result(p *Prepared, resp *Response, sendErr error) *mcp.CallToolResult {
+// NotSentError says that no connection to the API was made, so nothing can
+// have happened there.
+type NotSentError struct{ err error }
+
+func (e *NotSentError) Error() string { return e.err.Error() }
+
+// Unwrap returns the reason.
+func (e *NotSentError) Unwrap() error { return e.err }
+
+// Sign returns a keyed hash of what a call does that only holders of the
+// API key can check a guess against, or "" when there is no key. It starts
+// with a hash of the key and of the tool's shape: once either has changed,
+// two hashes that differ say nothing.
+func (c *Client) Sign(t *tools.Tool, action tools.Action) string {
+	if c.apiKey == "" {
+		return ""
+	}
+	mac := func(s string) []byte {
+		h := hmac.New(sha256.New, []byte(c.apiKey))
+		h.Write([]byte(s))
+		return h.Sum(nil)
+	}
+	return fmt.Sprintf("hmac-%x:%x", mac("key\x00" + t.Shape())[:4], mac("action\x00"+action.String()))
+}
+
+// Signed reports whether a hash was made by Sign with this client's key,
+// when the tool was as it is now.
+func (c *Client) Signed(t *tools.Tool, hash string) bool {
+	prefix, _, ok := strings.Cut(hash, ":")
+	mine, _, _ := strings.Cut(c.Sign(t, nil), ":")
+	return ok && mine != "" && prefix == mine
+}
+
+// Uncertain reports whether a response leaves open if a write happened. A
+// gateway answers 502 or 504 when it lost the API's reply, and a 500 can
+// come after the change was saved. A redirect isn't followed, and may point
+// at what was made.
+func Uncertain(t *tools.Tool, status int) bool {
+	return !t.ReadOnly() && (status >= 500 || status == http.StatusRequestTimeout || status >= 300 && status <= 399)
+}
+
+const unknownAdvice = "The result is unknown; check before retrying, and reuse the same Idempotency-Key if you retry."
+
+// Result maps an upstream response, or the error from Send, to a tool
+// result. The API key is removed from it, in case the API repeats the
+// request in its answer.
+func (c *Client) Result(p *Prepared, resp *Response, sendErr error) *mcp.CallToolResult {
+	if resp != nil {
+		clean := *resp
+		clean.Body = []byte(secret.Scrub(string(resp.Body), c.apiKey, Redacted))
+		resp = &clean
+	}
+	return result(p, resp, sendErr)
+}
+
+func result(p *Prepared, resp *Response, sendErr error) *mcp.CallToolResult {
 	call := p.Method + " " + p.Path
+	if notSent := (*NotSentError)(nil); errors.As(sendErr, &notSent) {
+		return errorResult("Could not connect to the API for %s: %v. Nothing was sent.", call, sendErr)
+	}
 	if sendErr != nil {
-		return errorResult("Upstream unreachable for %s: %v. The result is unknown; check before retrying, and reuse the same Idempotency-Key if you retry.", call, sendErr)
+		return errorResult("Upstream unreachable for %s: %v. %s", call, sendErr, unknownAdvice)
 	}
 	status := fmt.Sprintf("HTTP %d %s from %s", resp.Status, http.StatusText(resp.Status), call)
 
@@ -274,10 +434,14 @@ func Result(p *Prepared, resp *Response, sendErr error) *mcp.CallToolResult {
 				detail = flat
 			}
 		}
-		if detail == "" {
-			return errorResult("%s", status)
+		text := status
+		if detail != "" {
+			text += ": " + detail
 		}
-		return errorResult("%s: %s", status, detail)
+		if Uncertain(p.Tool, resp.Status) {
+			text += "\n" + unknownAdvice
+		}
+		return errorResult("%s", text)
 	}
 
 	if len(bytes.TrimSpace(resp.Body)) == 0 {
@@ -287,11 +451,13 @@ func Result(p *Prepared, resp *Response, sendErr error) *mcp.CallToolResult {
 		return errorResult("%s: the response was larger than %d bytes and was cut off", status, MaxResponseBytes)
 	}
 	res := textResult(string(resp.Body))
-	if p.Tool.Def.OutputSchema != nil {
-		var structured any
-		if json.Unmarshal(resp.Body, &structured) == nil {
-			res.StructuredContent = structured
-		}
+	// Also as an object, for clients that read that. Numbers are kept digit
+	// for digit: an id above 2^53 changes in a float64.
+	var structured map[string]any
+	dec := json.NewDecoder(bytes.NewReader(resp.Body))
+	dec.UseNumber()
+	if dec.Decode(&structured) == nil && structured != nil && json.Valid(resp.Body) {
+		res.StructuredContent = structured
 	}
 	return res
 }

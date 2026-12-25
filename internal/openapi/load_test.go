@@ -91,3 +91,69 @@ func TestLoadFile(t *testing.T) {
 		t.Error("expected an error for a missing file")
 	}
 }
+
+// A mark writgate would not act on stops it: whoever wrote it believes a
+// value is kept out of the log.
+func TestMarksInAPlaceThatHasNoEffect(t *testing.T) {
+	const doc = `openapi: 3.1.0
+info: {title: t, version: "1"}
+components:
+  schemas:
+    Card: {type: object, properties: {number: {type: string, SCHEMA}, x-writgate-sensitive: {type: string}}, example: {x-writgate-nonsense: 1}}
+    Alias: {$ref: "#/components/schemas/Card", ALIAS}
+  parameters:
+    P: {name: p, in: query, PARAM, schema: {type: string}}
+paths:
+  /pay:
+    PATH
+    parameters: [{$ref: "#/components/parameters/P", REFPARAM}]
+    post:
+      OP
+      requestBody:
+        BODY
+        content:
+          application/json:
+            MEDIA
+            schema: {$ref: "#/components/schemas/Card"}
+      responses:
+        "200":
+          RESPONSE
+          description: ok
+          headers: {X-A: {HEADER, schema: {type: string}}}
+`
+	const mark = "x-writgate-sensitive: true"
+	build := func(at map[string]string) error {
+		s := doc
+		for _, name := range []string{"SCHEMA", "REFPARAM", "ALIAS", "PARAM", "PATH", "OP", "BODY", "MEDIA", "RESPONSE", "HEADER"} {
+			with, ok := at[name]
+			if !ok {
+				with = "x-other: 1"
+			}
+			s = strings.ReplaceAll(s, name, with)
+		}
+		_, err := Load([]byte(s), Options{})
+		return err
+	}
+	if err := build(map[string]string{"SCHEMA": mark, "PARAM": "x-writgate-sensitive: False", "HEADER": mark, "OP": "x-writgate-identity: [number]"}); err != nil {
+		t.Errorf("marks in their places: %v", err)
+	}
+	for _, tt := range []struct{ at, mark, want string }{
+		{"PATH", mark, "paths./pay.x-writgate-sensitive"},
+		{"OP", mark, "no effect on an operation"},
+		{"BODY", mark, "requestBody.x-writgate-sensitive"},
+		{"MEDIA", mark, "content.application/json.x-writgate-sensitive"},
+		{"RESPONSE", mark, "responses.200.x-writgate-sensitive"},
+		{"SCHEMA", "x-writgate-sensitve: true", "knows no mark"},
+		{"SCHEMA", "X-Writgate-Sensitive: true", "knows no mark"},
+		{"SCHEMA", "x-writgate-sensitive: yess", "must be true or false"},
+		{"SCHEMA", "x-writgate-lookup: find", "only on an operation"},
+		{"REFPARAM", mark, "no effect beside a $ref"},
+		{"ALIAS", mark, "only a $ref"},
+		{"ALIAS", "format: password", "only a $ref"},
+		{"OP", "x-writgate-destructive: no-idea", "must be true or false"},
+	} {
+		if err := build(map[string]string{tt.at: tt.mark}); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s on %s: %v, want %q", tt.mark, tt.at, err, tt.want)
+		}
+	}
+}
