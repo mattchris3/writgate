@@ -109,7 +109,7 @@ func TestProgramKeys(t *testing.T) {
 		{name: "both", shared: one, named: "agent=" + two, wantErr: "not both"},
 		{name: "a key without a name", named: one, wantErr: "entry 1 is not name=key"},
 		{name: "one key for two programs", named: "a=" + one + ",b=" + one, wantErr: "same key"},
-		{name: "one name twice", named: "a=" + one + ",A=" + two, wantErr: "listed twice"},
+		{name: "one name twice", named: "a=" + one + ",A=" + two, wantErr: "entry 2 has the same name"},
 		{name: "the API key", named: "agent=api-key-0123456789", wantErr: "needs its own"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -136,7 +136,7 @@ func TestAProgramsKeyCannotApprove(t *testing.T) {
 	t.Setenv(approverKeysEnv, "matthew=two-key-0123456789")
 	var out bytes.Buffer
 	code := run([]string{"serve", "--transport", "http", "--spec", "nope.json", "--upstream", "http://localhost:1", "--policy", "internal/policy/testdata/ask.yaml"}, &out, &out)
-	if code != 2 || !strings.Contains(out.String(), "the key of matthew is also used") {
+	if code != 2 || !strings.Contains(out.String(), "the key in entry 1 is also used") {
 		t.Errorf("exit %d: %s", code, out.String())
 	}
 }

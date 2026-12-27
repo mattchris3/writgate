@@ -50,6 +50,7 @@ type Found struct {
 type Approval struct {
 	Held     Record
 	Decision string // a decided record's result, or "" while it waits
+	By       string // whose key decided
 	Reason   string // why, if a reason was given
 	Time     string // of the newest record about it
 	// Refused is the rule that stopped an approved call from being sent
@@ -173,7 +174,7 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 			case r.By == "" && (r.Result == ResultApproved || r.Result == ResultRejected):
 				rep.problem(n, n, fmt.Sprintf("says record %d was %s, but not by whom", r.HeldSeq, r.Result))
 			default:
-				a.Decision, a.Reason, a.Time = r.Result, r.Error, r.Time
+				a.Decision, a.By, a.Reason, a.Time = r.Result, r.By, r.Error, r.Time
 			}
 		case TypeOutcome:
 			intent, ok := open[r.IntentSeq]

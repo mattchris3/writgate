@@ -641,7 +641,9 @@ func TestNotGiven(t *testing.T) {
 	doc, err := openapi.Load([]byte(`{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{"/pay":{"post":{"operationId":"pay",
 		"parameters":[{"name":"note","in":"query","schema":{"type":"string"}}],
 		"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
-			"note":{"type":"string"},"amount":{"type":["integer","null"],"description":"Omit for all."}}}}}},
+			"note":{"type":"string"},"amount":{"type":["integer","null"],"description":"Omit for all."},
+			"currency":{"type":"string","description":"ISO code.","default":"GBP"},
+			"lines":{"type":"array","items":{"type":"object","properties":{"sku":{"type":"string"},"to":{"type":"object","properties":{"limit":{"type":"integer"}}}}}}}}}}},
 		"responses":{"200":{"description":"ok"}}}}}}`), openapi.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -653,9 +655,10 @@ func TestNotGiven(t *testing.T) {
 	// note is in both places, so the body is one argument.
 	for args, want := range map[string]string{
 		`{}`:                     `map[body: note:]`,
-		`{"note":"a","body":{}}`: `map[body.amount:Omit for all. body.note:]`,
-		`{"note":"a","body":{"amount":null,"note":"b"}}`: `map[body.amount:Omit for all.]`,
-		`{"note":"a","body":{"amount":0,"note":""}}`:     `map[]`,
+		`{"note":"a","body":{}}`: `map[body.amount:Omit for all. body.currency:ISO code. (default: GBP) body.lines: body.note:]`,
+		`{"note":"a","body":{"amount":null,"note":"b","currency":"USD","lines":[]}}`:                                `map[body.amount:Omit for all.]`,
+		`{"note":"a","body":{"amount":0,"note":"","currency":"","lines":[{"sku":"a","to":{"limit":1}}]}}`:           `map[]`,
+		`{"note":"a","body":{"amount":0,"note":"","currency":"","lines":[{"sku":"a","to":{}},{"to":{"limit":1}}]}}`: `map[body.lines[0].to.limit: body.lines[1].sku:]`,
 	} {
 		var m map[string]any
 		if err := json.Unmarshal([]byte(args), &m); err != nil {
@@ -664,6 +667,17 @@ func TestNotGiven(t *testing.T) {
 		if got := fmt.Sprint(ts[0].NotGiven(m)); got != want {
 			t.Errorf("%s: %s, want %s", args, got, want)
 		}
+	}
+
+	// A long list doesn't push out what counts for the whole call.
+	lines := make([]any, 1_000_000)
+	for i := range lines {
+		lines[i] = map[string]any{}
+	}
+	start := time.Now()
+	got := ts[0].NotGiven(map[string]any{"body": map[string]any{"lines": lines}})
+	if _, ok := got["body.amount"]; !ok || got["..."] == "" || len(got) > maxNotGiven+10 || time.Since(start) > time.Second {
+		t.Errorf("%d are listed after %s: %.300s", len(got), time.Since(start), fmt.Sprint(got))
 	}
 }
 

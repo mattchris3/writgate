@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"sort"
@@ -70,22 +71,55 @@ type Tool struct {
 	Lookup string
 }
 
+const (
+	maxNotGiven = 200    // more than a person reads
+	maxLooked   = 10_000 // values, so that a strange request costs little time
+)
+
 // NotGiven returns the arguments a call leaves out, or gives as null, with
-// what the API says about each. A field of a body argument is "body.amount".
+// what the API says about each and the default. A field inside another one is
+// "body.amount" or "lines[0].quantity". When there are too many, "..." says
+// so; those furthest out come first.
 func (t *Tool) NotGiven(args map[string]any) map[string]string {
 	out := map[string]string{}
-	add := func(schema, args map[string]any, prefix string) {
-		for name := range fieldNames(schema) {
-			if args[name] == nil {
-				about, _ := property(schema, name)["description"].(string)
-				out[prefix+name] = about
-			}
-		}
+	type part struct {
+		schema map[string]any
+		v      any
+		path   string
 	}
 	input, _ := t.Def.InputSchema.(map[string]any)
-	add(input, args, "")
-	if body, ok := args["body"].(map[string]any); ok && t.Args["body"].In == InBody {
-		add(property(input, "body"), body, "body.")
+	next := []part{{input, args, ""}}
+	for i := 0; i < len(next); i++ {
+		if i >= maxLooked || len(out) >= maxNotGiven {
+			out["..."] = "The request is too large to list everything that was left out."
+			break
+		}
+		path := next[i].path
+		switch v := next[i].v.(type) {
+		case []any:
+			for j, e := range v {
+				if len(next) > maxLooked {
+					break
+				}
+				next = append(next, part{next[i].schema, e, fmt.Sprintf("%s[%d]", path, j)}) // a list has the fields of its items
+			}
+		case map[string]any:
+			if path != "" {
+				path += "."
+			}
+			for _, name := range slices.Sorted(maps.Keys(fieldNames(next[i].schema))) {
+				field := property(next[i].schema, name)
+				if v[name] != nil {
+					next = append(next, part{field, v[name], path + name})
+					continue
+				}
+				about, _ := field["description"].(string)
+				if d, ok := field["default"]; ok && d != nil {
+					about = strings.TrimSpace(fmt.Sprintf("%s (default: %v)", about, d))
+				}
+				out[path+name] = about
+			}
+		}
 	}
 	return out
 }

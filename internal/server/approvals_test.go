@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -153,10 +155,10 @@ func TestAHeldCallIsSentOnceAfterApproval(t *testing.T) {
 	}
 
 	recs := o.records(t)
-	if types(recs) != "held decided:approved intent outcome" {
+	if types(recs) != "held decided:approved intent outcome denied" || !strings.Contains(recs[4].Rule, "record 1") {
 		t.Fatalf("records: %s", types(recs))
 	}
-	for _, r := range recs {
+	for _, r := range recs[:4] {
 		if r.CallID != id {
 			t.Errorf("record %d has number %s, want %s", r.Seq, r.CallID, id)
 		}
@@ -207,8 +209,8 @@ func TestTheSameCallAtTheSameMomentIsHeldOnce(t *testing.T) {
 			t.Fatalf("numbers = %v", ids)
 		}
 	}
-	if types(o.records(t)) != "held" {
-		t.Errorf("records: %s", types(o.records(t)))
+	if got := types(o.records(t)); got != "held"+strings.Repeat(" denied", len(ids)-1) {
+		t.Errorf("records: %s", got)
 	}
 }
 
@@ -268,6 +270,186 @@ func TestThePersonSeesWhatWasLeftOut(t *testing.T) {
 	}
 }
 
+const transferSpec = `{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{"/transfers":{"post":{"operationId":"create_transfer",
+	"parameters":[{"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string"}},{"name":"X-Account","in":"header","schema":{"type":"string"}}],
+	"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","required":["iban","amount"],
+		"properties":{"iban":{"type":"string","x-writgate-sensitive":true},"amount":{"type":"integer"},"note":{"type":"string"}}}}}},
+	"responses":{"200":{"description":"ok"}}}}}}`
+
+func transferOffice(t *testing.T) *office {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "spec.json")
+	if err := os.WriteFile(path, []byte(transferSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return startOffice(t, auditOpts{spec: path}, 0)
+}
+
+func transfer(key string, more map[string]any) map[string]any {
+	args := map[string]any{"iban": "GB33BUKB20201555555555", "amount": 5, "Idempotency-Key": key}
+	maps.Copy(args, more)
+	return args
+}
+
+func (o *office) askTransfer(t *testing.T, args map[string]any) string {
+	t.Helper()
+	res := o.call(t, "create_transfer", args)
+	s, _ := res.StructuredContent.(map[string]any)
+	id, _ := s["approval_id"].(string)
+	if id == "" {
+		t.Fatalf("not held: %s", text(res))
+	}
+	return id
+}
+
+// The person has just seen the marked value, and can quote it.
+func TestAReasonDoesNotPutAMarkedValueInTheLog(t *testing.T) {
+	const withheld = "[not logged: it holds a marked value]"
+	for reason, want := range map[string]string{
+		"wrong account, GB33BUKB20201555555555 is not theirs": "wrong account, [redacted] is not theirs",
+		"GB33 BUKB 2020 1555 5555 55 is not theirs":           withheld,
+		"gb33-bukb-2020-1555-5555-55?":                        withheld,
+		"wrong account, it ends in 55":                        "wrong account, it ends in 55",
+	} {
+		o := transferOffice(t)
+		id := o.askTransfer(t, transfer("k1", nil))
+		o.http(t, annaKey, "POST", "/"+id+"/reject", fmt.Sprintf(`{"reason":%q}`, reason))
+		recs := o.records(t)
+		if last := recs[len(recs)-1]; last.Error != want || (len(last.Redacted) == 1) != (want != reason) || strings.Contains(o.raw(t), "GB33") {
+			t.Errorf("%s:\n%s", reason, o.raw(t))
+		}
+		if got := text(o.status(t, id)); !strings.Contains(got, reason) {
+			t.Errorf("the agent is told: %s", got)
+		}
+		o.verify(t)
+	}
+}
+
+// An optional header can name the account to pay from.
+func TestAnotherHeaderIsAnotherCall(t *testing.T) {
+	o := transferOffice(t)
+	id := o.askTransfer(t, transfer("k1", map[string]any{"X-Account": "acct_1"}))
+	refused := func(when, key string) {
+		t.Helper()
+		res := o.call(t, "create_transfer", transfer(key, map[string]any{"X-Account": "acct_2"}))
+		if !res.IsError || !strings.Contains(text(res), "with other arguments") {
+			t.Errorf("%s, another account with key %s = %s", when, key, text(res))
+		}
+	}
+	refused("while it waits", "k1")
+	refused("while it waits", "k2")
+	if again := o.askTransfer(t, transfer("k2", map[string]any{"X-Account": "acct_1"})); again != id {
+		t.Error("the same call was held twice")
+	}
+	o.http(t, annaKey, "POST", "/"+id+"/approve", "")
+	refused("afterwards", "k1")
+	if n := strings.Count(o.raw(t), "acct_2"); n != 3 || o.hits() != 1 {
+		t.Errorf("%d records of the other account, %d requests", n, o.hits())
+	}
+	o.verify(t)
+}
+
+// A paid call must not be answered with "it has not happened yet" because
+// another one for the same action waits.
+func TestACallIsAnsweredWithItsOwnResult(t *testing.T) {
+	o := startOffice(t, auditOpts{}, 0)
+	paid := o.ask(t, refund("k1", 500))
+	o.http(t, annaKey, "POST", "/"+paid+"/approve", "")
+	waiting := o.ask(t, refund("k2", 500))
+	if res := o.call(t, "create_refund", refund("k1", 500)); !strings.Contains(text(res), `"id":"re_1"`) {
+		t.Errorf("the paid call again = %s", text(res))
+	}
+	res := o.call(t, "create_refund", refund("k3", 500))
+	if note, _ := res.Content[len(res.Content)-1].(*mcp.TextContent); !strings.Contains(text(res), waiting) || note == nil || !strings.Contains(note.Text, "another Idempotency-Key (k2)") {
+		t.Errorf("a third key = %s", text(res))
+	}
+	if res := o.call(t, "create_refund", refund("k2", 500)); !strings.Contains(text(res), waiting) || len(res.Content) != 1 {
+		t.Errorf("the waiting call again = %s", text(res))
+	}
+	o.verify(t)
+}
+
+func TestThePersonSeesThatItWasApprovedBefore(t *testing.T) {
+	o := startOffice(t, auditOpts{}, 0)
+	first := o.ask(t, refund("k1", 500))
+	_, v := o.http(t, annaKey, "POST", "/"+first+"/approve", "")
+	if v["approved_before"] != nil {
+		t.Errorf("the first one = %v", v)
+	}
+	other := refund("k0", 500)
+	other["charge_id"] = "ch_2"
+	if _, v := o.http(t, annaKey, "GET", "/"+o.ask(t, other), ""); v["approved_before"] != nil {
+		t.Errorf("another charge = %v", v)
+	}
+	check := func(when string, o *office) {
+		t.Helper()
+		_, v := o.http(t, annaKey, "GET", "/"+o.ask(t, refund("k2", 500)), "")
+		if got := fmt.Sprint(v["approved_before"]); !strings.Contains(got, first) || !strings.Contains(got, "by:anna") {
+			t.Errorf("%s: approved_before = %s", when, got)
+		}
+	}
+	check("at once", o)
+
+	if err := o.log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	past, err := recovery.Approvals(o.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("after a restart", startOffice(t, auditOpts{path: o.path, past: past}, 0))
+}
+
+// What a terminal doesn't show, or shows somewhere else, is written out.
+func TestHiddenCharactersAreVisible(t *testing.T) {
+	o := transferOffice(t)
+	note := "\u202e000,1 yap\u200b\u009b31m\u2028\u2800\u3164 \U000e0041 Zoë 你好 🙂"
+	id := o.askTransfer(t, transfer("k1", map[string]any{"note": note}))
+	req, _ := http.NewRequest("GET", o.url+"/"+id, nil)
+	req.Header.Set("Authorization", "Bearer "+annaKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(raw), `\u202e000,1 yap\u200b\u009b31m\u2028\u2800\u3164 \udb40\udc41 Zoë 你好 🙂"`) {
+		t.Errorf("the person gets %s", raw)
+	}
+	var v struct {
+		Request struct{ Body struct{ Note string } }
+	}
+	if err := json.Unmarshal(raw, &v); err != nil || v.Request.Body.Note != note {
+		t.Errorf("read back: %q, %v", v.Request.Body.Note, err)
+	}
+}
+
+func TestWaitingCallsCannotFillTheMemory(t *testing.T) {
+	o := transferOffice(t)
+	big := strings.Repeat("x", maxHeldBytes/3)
+	var ids []string
+	for i := range 3 {
+		res := o.call(t, "create_transfer", transfer(fmt.Sprintf("k%d", i), map[string]any{"amount": i, "note": big}))
+		if s, ok := res.StructuredContent.(map[string]any); ok {
+			ids = append(ids, s["approval_id"].(string))
+		} else if i < 2 || !strings.Contains(text(res), "too many calls") {
+			t.Fatalf("call %d = %s", i, text(res))
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatalf("%d are held", len(ids))
+	}
+	// A decided one makes room, and is forgotten when that is needed.
+	o.http(t, annaKey, "POST", "/"+ids[0]+"/reject", "")
+	o.askTransfer(t, transfer("k3", map[string]any{"amount": 3, "note": big}))
+	if got := text(o.status(t, ids[0])); !strings.Contains(got, "knows no approval") {
+		t.Errorf("the oldest = %.200s", got)
+	}
+	if got := text(o.status(t, ids[1])); !strings.Contains(got, "Waiting for a person") {
+		t.Errorf("one that waits = %.200s", got)
+	}
+}
+
 func TestARejectedCallIsNeverSent(t *testing.T) {
 	o := startOffice(t, auditOpts{}, 0)
 	id := o.ask(t, refund("k1", 500))
@@ -281,11 +463,14 @@ func TestARejectedCallIsNeverSent(t *testing.T) {
 		t.Errorf("approve after reject = %d", code)
 	}
 	for _, res := range []*mcp.CallToolResult{o.status(t, id), o.call(t, "create_refund", refund("k1", 500))} {
+		if strings.Contains(text(res), apiKey) {
+			t.Error("the agent gets the API key")
+		}
 		if !res.IsError || !strings.Contains(text(res), `The reason: "wrong customer, key `) || !strings.Contains(text(res), `". Nothing was sent.`) || !strings.Contains(text(res), "Nothing was sent") {
 			t.Errorf("result = %s", text(res))
 		}
 	}
-	if o.hits() != 0 || types(o.records(t)) != "held decided:rejected" || o.records(t)[1].By != "anna" {
+	if o.hits() != 0 || types(o.records(t)) != "held decided:rejected denied" || o.records(t)[1].By != "anna" {
 		t.Errorf("hits = %d\n%s", o.hits(), o.raw(t))
 	}
 	if strings.Contains(o.raw(t), apiKey) {
@@ -434,8 +619,11 @@ func TestNothingIsSentWhenADecisionCantBeWritten(t *testing.T) {
 			continue
 		}
 		id := res.StructuredContent.(map[string]any)["approval_id"].(string)
-		code, _ := o.http(t, matthewKey, "POST", "/"+id+"/approve", "")
-		if o.hits() != 0 || failFrom == 2 && code != 503 {
+		code, v := o.http(t, matthewKey, "POST", "/"+id+"/approve", "")
+		if a, _ := v["approval"].(map[string]any); a["status"] != "refused" {
+			t.Errorf("failing from write %d, the person is told: %v", failFrom, v)
+		}
+		if o.hits() != 0 || code != 503 {
 			t.Errorf("failing from write %d: approve = %d, the API got %v", failFrom, code, o.seen)
 		}
 		if res := o.status(t, id); !res.IsError || !strings.Contains(text(res), "not sent") {
@@ -528,14 +716,18 @@ func TestParseKeys(t *testing.T) {
 		t.Errorf("got %v %v", good, err)
 	}
 	for name, s := range map[string]string{
-		"nothing":         "",
-		"no name":         matthewKey,
-		"short":           "matthew=short",
-		"the agent's key": "matthew=" + httpKey,
-		"one key for two": "matthew=" + matthewKey + ",anna=" + matthewKey,
-		"one name twice":  "matthew=" + matthewKey + ",Matthew=" + annaKey,
-		"trailing comma":  "matthew=" + matthewKey + ",",
-		"space in a key":  "matthew=matthew key 0123456789",
+		"nothing":               "",
+		"no name":               matthewKey,
+		"short":                 "matthew=short",
+		"the agent's key":       "matthew=" + httpKey,
+		"one key for two":       "matthew=" + matthewKey + ",anna=" + matthewKey,
+		"one name twice":        "matthew=" + matthewKey + ",Matthew=" + annaKey,
+		"trailing comma":        "matthew=" + matthewKey + ",",
+		"space in a key":        "matthew=matthew key 0123456789",
+		"swapped":               "3f9c0123456789=matthew",
+		"key ends in =":         "bWF0dGhldy1rZXkt0123456789=",
+		"swapped, twice":        matthewKey + "=daily-reconciliation-1," + matthewKey + "=daily-reconciliation-2",
+		"swapped, one for both": "3f9c0123456789=daily-reconciliation,4a1d0123456789=daily-reconciliation",
 	} {
 		if got, err := ParseKeys(s, httpKey, ""); err == nil {
 			t.Errorf("%s: got %v", name, got)

@@ -49,7 +49,7 @@ func runAuditSettle(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	seq := fs.Uint64("record", 0, "number of the call's record, as audit verify lists it (required)")
 	result := fs.String("result", "", "what happened: applied or not_applied (required)")
-	note := fs.String("note", "", "who checked it, and how; it is written to the log (required)")
+	note := fs.String("note", "", "who checked it, and how; it is written to the log as it is, so leave out customer data (required)")
 	cpFlag := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: writgate audit settle --record N --result applied|not_applied --note TEXT [LOG]\n\nLOG defaults to %s.\n\n", defaultAuditLog)

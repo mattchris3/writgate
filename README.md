@@ -204,7 +204,7 @@ curl -H "Authorization: Bearer $KEY" -X POST http://127.0.0.1:8090/approvals/$ID
 curl -H "Authorization: Bearer $KEY" -X POST http://127.0.0.1:8090/approvals/$ID/reject -d '{"reason":"wrong customer"}'
 ```
 
-They see the exact request, and writgate sends that one, once. The log records whose key approved it, and `audit verify` fails if the approval is missing or the request differs. Waiting calls are dropped after 24 hours (`--approval-expiry`) and when writgate stops.
+They see the exact request, and whether the same thing was approved in the last day. writgate sends that request, once. The log records whose key approved it, and `audit verify` fails if the approval is missing or the request differs. Waiting calls are dropped after 24 hours (`--approval-expiry`) and when writgate stops.
 
 ### Audit log
 
