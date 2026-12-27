@@ -525,6 +525,81 @@ func TestARefundWaitsForAPerson(t *testing.T) {
 	}
 }
 
+// Two programs with a key each: the log tells them apart, and after a
+// restart without one of the keys the other still works.
+func TestEachProgramHasItsOwnKey(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "audit.jsonl")
+	const checkKey, agentKey = "e2e-check-key-0123456789", "e2e-agent-key-0123456789"
+	start := func(keys string) (string, func()) {
+		addr := freeAddr(t)
+		cmd := serve(apiURL, log, "--transport", "http", "--listen", addr)
+		cmd.Env = append(cmd.Env, "WRITGATE_HTTP_KEY=", "WRITGATE_PROGRAM_KEYS="+keys)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill() })
+		waitFor(t, "http://"+addr+"/healthz")
+		return "http://" + addr + "/mcp", func() {
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Errorf("writgate after SIGTERM: %v", err)
+			}
+		}
+	}
+	list := func(url, key string) error {
+		cs, err := mcp.NewClient(&mcp.Implementation{Name: "same-name", Version: "1.0"}, nil).Connect(context.Background(),
+			&mcp.StreamableClientTransport{Endpoint: url, HTTPClient: &http.Client{Transport: bearer(key)}, DisableStandaloneSSE: true}, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = cs.Close() }()
+		ok(t, cs, "list_charges", nil)
+		return nil
+	}
+
+	url, stop := start("daily-check=" + checkKey + ",agent=" + agentKey)
+	for _, key := range []string{checkKey, agentKey} {
+		if err := list(url, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop()
+	url, stop = start("daily-check=" + checkKey)
+	if err := list(url, checkKey); err != nil {
+		t.Errorf("the key that stayed: %v", err)
+	}
+	if err := list(url, agentKey); err == nil {
+		t.Error("the key that was taken away still works")
+	}
+	stop()
+
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for line := range strings.Lines(string(data)) {
+		var r struct{ Type, Program string }
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Type == "intent" {
+			got = append(got, r.Program)
+		}
+	}
+	if strings.Join(got, " ") != "daily-check agent daily-check" {
+		t.Errorf("programs in the log = %v", got)
+	}
+	if bytes.Contains(data, []byte(checkKey)) || bytes.Contains(data, []byte(agentKey)) {
+		t.Error("a key is in the audit log")
+	}
+	if out, code := writgate(t, "audit", "verify", log); code != 0 {
+		t.Errorf("audit verify = exit %d:\n%s", code, out)
+	}
+}
+
 // freeAddr returns an address nothing listens on.
 func freeAddr(t *testing.T) string {
 	t.Helper()

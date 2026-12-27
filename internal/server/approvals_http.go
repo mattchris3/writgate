@@ -1,15 +1,12 @@
 package server
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -23,48 +20,14 @@ import (
 // the address agents use.
 const ApprovalsPath = "/approvals"
 
-// Approver is a person who may decide, and their key.
-type Approver struct {
-	Name string
-	Key  string
-}
-
-var approverName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`)
-
-// ParseApprovers reads "name=key,name=key". Each person has a key of their
-// own, or the log couldn't say who decided. inUse are the keys that may not
-// be among them, such as the agent's.
-func ParseApprovers(s string, inUse ...string) ([]Approver, error) {
-	var out []Approver
-	for i, part := range strings.Split(s, ",") {
-		name, key, ok := strings.Cut(strings.TrimSpace(part), "=")
-		// The text itself isn't repeated: it can be a key.
-		switch {
-		case !ok || !approverName.MatchString(name):
-			return nil, fmt.Errorf("entry %d is not name=key, with a name of letters, digits and . _ @ -", i+1)
-		case len(key) < MinHTTPKey:
-			return nil, fmt.Errorf("the key of %s must be at least %d characters", name, MinHTTPKey)
-		case strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r > '~' }):
-			return nil, fmt.Errorf("the key of %s has a space or a character outside ASCII", name)
-		case slices.Contains(inUse, key):
-			return nil, fmt.Errorf("the key of %s is also the agent's key or the API key; approving needs its own", name)
-		case slices.ContainsFunc(out, func(a Approver) bool { return strings.EqualFold(a.Name, name) }):
-			return nil, fmt.Errorf("%s is listed twice", name)
-		case slices.ContainsFunc(out, func(a Approver) bool { return a.Key == key }):
-			return nil, fmt.Errorf("%s has the same key as someone else", name)
-		}
-		out = append(out, Approver{Name: name, Key: key})
-	}
-	return out, nil
-}
-
 // approvalView is a held call as a person sees it. The request is the one
 // that will be sent, with nothing masked.
 type approvalView struct {
 	ID      string       `json:"id"`
 	Status  string       `json:"status"`
 	Tool    string       `json:"tool"`
-	Client  string       `json:"client,omitempty"` // what the agent called itself
+	Program string       `json:"program,omitempty"` // whose key it came with
+	Client  string       `json:"client,omitempty"`  // what the agent called itself
 	Rule    string       `json:"rule"`
 	Record  uint64       `json:"record"` // its place in the audit log
 	Asked   string       `json:"asked"`
@@ -88,7 +51,7 @@ type requestView struct {
 
 // view describes h. a.mu is held.
 func (a *Approvals) view(h *held) approvalView {
-	v := approvalView{ID: h.id(), Status: h.state, Tool: h.record.Tool, Client: h.record.Client, Rule: h.record.Rule, Record: h.record.Seq,
+	v := approvalView{ID: h.id(), Status: h.state, Tool: h.record.Tool, Program: h.record.Program, Client: h.record.Client, Rule: h.record.Rule, Record: h.record.Seq,
 		Asked: h.record.Time, Expires: h.record.Expires, By: h.by, Reason: h.reason}
 	if p := h.prepared; p != nil {
 		v.Request = &requestView{Method: p.Method, URL: p.URL, Headers: map[string]string{}, Body: p.Body, NotGiven: h.tool.NotGiven(p.Args)}
@@ -115,30 +78,21 @@ func (a *Approvals) view(h *held) approvalView {
 //	POST /approvals/{id}/reject   drop it; {"reason": "..."} is optional
 //
 // Every request must carry the bearer key of one of the approvers.
-func (a *Approvals) Handler(approvers []Approver, logger *slog.Logger) (http.Handler, error) {
+func (a *Approvals) Handler(approvers []NamedKey, logger *slog.Logger) (http.Handler, error) {
 	if len(approvers) == 0 {
 		return nil, errors.New("nobody can approve: no approver keys")
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	type hashed struct {
-		name string
-		sum  [sha256.Size]byte
-	}
-	var keys []hashed
-	for _, p := range approvers {
-		keys = append(keys, hashed{p.Name, sha256.Sum256([]byte(p.Key))})
-	}
+	name := whose(approvers)
 	who := func(r *http.Request) string {
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		got, name := sha256.Sum256([]byte(token)), ""
-		for _, k := range keys { // all of them, so the time says nothing
-			if subtle.ConstantTimeCompare(got[:], k.sum[:]) == 1 && ok {
-				name = k.name
-			}
+		if !ok {
+			return ""
 		}
-		return name
+		person, _ := name(token)
+		return person
 	}
 
 	mux := http.NewServeMux()

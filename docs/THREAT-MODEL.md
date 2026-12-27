@@ -58,8 +58,8 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 - **Path arguments can't contain a slash.** An API that expects one, such as a file path, can't be served.
 - **It trusts the API.** If the API reports a refund that didn't happen, or hides one that did, recovery records the wrong answer.
 - **APIs with no lookup by Idempotency-Key can't be recovered automatically.** Those calls stay "unknown" until a person records what happened with `writgate audit settle`.
-- **The client name in the log is a label.** It is whatever the agent called itself.
-- **HTTP has one shared key for agents and no TLS.** Every agent with the key is the same caller, and can ask for the result of an approval whose number it knows. What people see at the approvals address is not masked. Put TLS in front before listening beyond localhost. Per-user identity (OAuth) is not built.
+- **The client name in the log is a label.** It is whatever the agent called itself. `program` is not: it says whose key the call came with, when the keys have names.
+- **A key is all there is to a program, and there is no TLS.** Whoever has a program's key is that program. With one shared `WRITGATE_HTTP_KEY` every agent is the same caller, and can ask for the result of an approval whose number it knows. With `WRITGATE_PROGRAM_KEYS` each has its own, but all have the same policy and share the call limit, so one can use it up for the others. What people see at the approvals address is not masked. Put TLS in front before listening beyond localhost. Per-user identity (OAuth) is not built.
 - **Refused HTTP requests are not in the audit log.** A 401 or 403 never became a tool call. Use the access log of whatever sits in front.
 - **Text that only hints at a marked field can slip through.** A value is recognised in JSON, and after the field's name and a `:`, `=` or `>`; not in a filter such as `email eq '...'`.
 - **Very large webs of schemas make startup slow.** Dozens of schemas that all refer to each other can take minutes and gigabytes.

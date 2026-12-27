@@ -151,6 +151,10 @@ func (a *Approvals) hold(ctx context.Context, h *held, invalid *mcp.CallToolResu
 		return invalid
 	}
 	repeat := func(first *held) *mcp.CallToolResult {
+		if first.record.Program != rec.Program {
+			g.refused(&rec, reason{rule: "another program asked for the same action: record " + fmt.Sprint(first.record.Seq)})
+			return refusal("Refused by writgate: another program has already asked for this action. Look up whether it happened before asking for it again. Request not sent.")
+		}
 		if h.prepared.Method != first.prepared.Method || h.prepared.URL != first.prepared.URL || !bytes.Equal(h.prepared.Body, first.prepared.Body) {
 			g.refused(&rec, reason{rule: "the same action was asked for with other arguments: record " + fmt.Sprint(first.record.Seq)})
 			return refusal(fmt.Sprintf("Refused by writgate: approval %s is for a %s on the same target with other arguments. "+
@@ -477,7 +481,8 @@ func (a *Approvals) status(_ context.Context, req *mcp.CallToolRequest) (*mcp.Ca
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, h := range a.calls {
-		if h.id() == args.ID {
+		// Another program's number is answered like one that doesn't exist.
+		if h.id() == args.ID && h.record.Program == programName(req) {
 			return a.answerLocked(h), nil
 		}
 	}

@@ -173,6 +173,7 @@ claude mcp add --transport http payments http://127.0.0.1:8080/mcp \
 ```
 
 - The endpoint is `/mcp`. Every request must carry the key in `WRITGATE_HTTP_KEY` as a bearer token, or it gets a 401. The key is at least 16 characters and, like the upstream key, is read only from the environment.
+- When several programs call, give each its own key: set `WRITGATE_PROGRAM_KEYS="daily-check=$KEY1,agent=$KEY2"` instead of `WRITGATE_HTTP_KEY`. The audit log then names the program behind each call as `program`, and only the program that asked for an approval can read its result. To take a key away, leave it out and restart; the other programs keep theirs, but calls still waiting for a person are cancelled by the restart.
 - A request a browser sends from another site is refused with a 403, so a web page can't reach a writgate on your machine.
 - At most 600 tool calls a minute are accepted, over stdio too. Change it with `--max-calls`; 0 turns it off.
 - It is stateless: each request stands alone and gets a JSON response, so several instances can sit behind a load balancer. Each instance needs its own audit log file.

@@ -3,9 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,31 +26,32 @@ const MCPPath = "/mcp"
 // that wait for the server to be up. It says nothing about the API.
 const HealthPath = "/healthz"
 
-// MinHTTPKey is the shortest key HTTPHandler accepts.
-const MinHTTPKey = 16
-
 // HTTPHandler serves srv over Streamable HTTP (docs/SPEC.md section 5).
 //
-// Every request to MCPPath must carry "Authorization: Bearer <key>". A
-// request a browser sends from another site is refused, so a web page
-// can't reach a writgate on the visitor's machine or network.
+// Every request to MCPPath must carry "Authorization: Bearer <key>" with
+// one of keys, whose name goes in the audit log. A request a browser sends
+// from another site is refused, so a web page can't reach a writgate on the
+// visitor's machine or network.
 //
 // The transport is stateless: each request stands alone and gets a JSON
 // response, so any number of instances can sit behind a load balancer. A
 // tool call is cancelled when its client hangs up or says so.
-func HTTPHandler(srv *mcp.Server, key string, logger *slog.Logger) (http.Handler, error) {
-	if len(key) < MinHTTPKey {
-		return nil, fmt.Errorf("the HTTP key must be at least %d characters", MinHTTPKey)
+func HTTPHandler(srv *mcp.Server, keys []NamedKey, logger *slog.Logger) (http.Handler, error) {
+	if len(keys) == 0 {
+		return nil, errors.New("nobody can call: no HTTP keys")
 	}
-	// Comparing hashes takes the same time whatever the token, so the
-	// response time says nothing about the key, not even its length.
-	want := sha256.Sum256([]byte(key))
+	for _, k := range keys {
+		if len(k.Key) < MinHTTPKey {
+			return nil, fmt.Errorf("an HTTP key must be at least %d characters", MinHTTPKey)
+		}
+	}
+	program := whose(keys)
 	verify := func(_ context.Context, token string, _ *http.Request) (*auth.TokenInfo, error) {
-		got := sha256.Sum256([]byte(token))
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+		name, ok := program(token)
+		if !ok {
 			return nil, auth.ErrInvalidToken
 		}
-		return &auth.TokenInfo{}, nil
+		return &auth.TokenInfo{UserID: name}, nil
 	}
 
 	var h http.Handler = mcp.NewStreamableHTTPHandler(
@@ -88,6 +88,7 @@ const maxPeek = 4 << 20
 type waiting struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	by     string // the program whose key it came with
 	call   string // the JSON-RPC id of a tool call, as it was sent
 	host   string // the client's address
 	agent  string // and its User-Agent
@@ -101,6 +102,9 @@ func trackCallers(next http.Handler) http.Handler {
 		defer cancel()
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		me := &waiting{ctx: ctx, cancel: cancel, host: host, agent: r.UserAgent()}
+		if info := auth.TokenInfoFromContext(ctx); info != nil {
+			me.by = info.UserID
+		}
 
 		data, err := io.ReadAll(io.LimitReader(r.Body, maxPeek))
 		body := r.Body
@@ -135,12 +139,13 @@ func trackCallers(next http.Handler) http.Handler {
 
 // cancelCall acts on MCP's notifications/cancelled, which arrives as a
 // request of its own, so the stateless SDK can't tell what it is about.
-// Clients number their calls 1, 2, 3, so two behind one proxy can use the
-// same id. Then nothing is cancelled: it could be the other one's refund.
+// It only reaches calls made with the same key. Clients number their calls
+// 1, 2, 3, so two behind one proxy can use the same id. Then nothing is
+// cancelled: it could be the other one's refund.
 func cancelCall(id string, by *waiting) {
 	var found []*waiting
 	callers.Range(func(_, v any) bool {
-		if c := v.(*waiting); id != "" && c.call == id && c.host == by.host {
+		if c := v.(*waiting); id != "" && c.call == id && c.by == by.by && c.host == by.host {
 			found = append(found, c)
 		}
 		return true
