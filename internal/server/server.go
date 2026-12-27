@@ -396,7 +396,8 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 			}
 		}
 
-		return g.send(ctx, t, p, invalid, red, act, intent), nil
+		result, _ := g.send(ctx, t, p, invalid, red, act, intent)
+		return result, nil
 	}
 }
 
@@ -412,17 +413,18 @@ func (g *gate) refused(rec *audit.Record, why reason) {
 
 // send writes the intent, makes the request and writes the outcome. invalid
 // is the answer to a call whose arguments don't fit; then nothing is sent.
-func (g *gate) send(ctx context.Context, t *tools.Tool, p *upstream.Prepared, invalid *mcp.CallToolResult, red *audit.Redactor, act did, intent *audit.Record) *mcp.CallToolResult {
+// logged is false when the intent could not be written: nothing is sent then
+// either.
+func (g *gate) send(ctx context.Context, t *tools.Tool, p *upstream.Prepared, invalid *mcp.CallToolResult, red *audit.Redactor, act did, intent *audit.Record) (result *mcp.CallToolResult, logged bool) {
 	// The intent must be safely stored before anything is sent. If it
 	// can't be, the call is refused.
 	seq, err := g.audit.Append(intent, true)
 	if err != nil {
 		g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
-		return refusal(refusedMessage)
+		return refusal(refusedMessage), false
 	}
 
 	outcome := &audit.Record{Type: audit.TypeOutcome, CallID: intent.CallID, IntentSeq: seq, Tool: t.Name()}
-	var result *mcp.CallToolResult
 	if invalid != nil {
 		outcome.Result = audit.ResultNotSent
 		outcome.Error = "Invalid arguments, request not sent" // the reason can repeat a value
@@ -458,12 +460,12 @@ func (g *gate) send(ctx context.Context, t *tools.Tool, p *upstream.Prepared, in
 	if _, err := g.audit.Append(outcome, false); err != nil {
 		g.logger.Error("audit log failed after a call was made; its result is not recorded and no more calls are accepted",
 			"tool", t.Name(), "call_id", intent.CallID, "intent_seq", seq, "err", err)
-		return result
+		return result, true
 	}
 	if act.exact != "" && !t.ReadOnly() {
 		g.settle(t, act, p.IdempotencyKey, intent, outcome)
 	}
-	return result
+	return result, true
 }
 
 // reason is why a call was refused, for its record.

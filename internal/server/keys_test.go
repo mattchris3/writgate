@@ -146,6 +146,11 @@ func TestAnApprovalBelongsToTheProgramThatAsked(t *testing.T) {
 		}
 	}
 	other("while it waits")
+	clash := refund("k1", 500)
+	clash["charge_id"] = "ch_2"
+	if got := text(callAs(t, check, "create_refund", clash)); !strings.Contains(got, "new Idempotency-Key") || strings.Contains(got, id) {
+		t.Errorf("another program with the same key for something else is told: %s", got)
+	}
 	if code, _ := o.http(t, matthewKey, "POST", "/"+id+"/approve", ""); code != 200 {
 		t.Fatalf("approve = %d", code)
 	}

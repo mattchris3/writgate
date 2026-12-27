@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -31,6 +33,8 @@ const (
 	keepDecided = 24 * time.Hour // how long the agent can still ask for the result
 	maxDecided  = 1000           // and how many are kept
 	maxReason   = 500
+	// maxHeldBytes is the most the requests of all of them take together.
+	maxHeldBytes = 32 << 20
 )
 
 // The states of a held call.
@@ -76,6 +80,8 @@ type held struct {
 	record   audit.Record // the held record; the intent repeats it
 	release  func()       // gives the action up, for a write
 	timer    *time.Timer
+	size     int      // of the request
+	before   []before // the same action, approved earlier
 
 	// Guarded by Approvals.mu.
 	state   string
@@ -89,6 +95,28 @@ type held struct {
 
 func (h *held) id() string { return h.record.CallID }
 
+// before is an earlier approval of the same action. An agent that gave up
+// waiting can ask again, and the person should know.
+type before struct {
+	ID      string `json:"id"`
+	Decided string `json:"decided"`
+	By      string `json:"by,omitempty"`
+}
+
+// sameRequest reports whether two calls ask for the same thing. Only the
+// Idempotency-Key may differ.
+func (h *held) sameRequest(o *held) bool {
+	p, q := h.prepared, o.prepared
+	return p.Method == q.Method && p.URL == q.URL && bytes.Equal(p.Body, q.Body) &&
+		maps.EqualFunc(withoutKey(p.Header), withoutKey(q.Header), slices.Equal)
+}
+
+func withoutKey(h http.Header) http.Header {
+	h = h.Clone()
+	maps.DeleteFunc(h, func(name string, _ []string) bool { return tools.IsKeyName(name) })
+	return h
+}
+
 // bind connects a to the gate, and takes over what the log says about
 // earlier approvals. The requests of those still open are gone, so they are
 // cancelled.
@@ -96,7 +124,7 @@ func (a *Approvals) bind(g *gate, past []audit.Approval) error {
 	a.g = g
 	for _, p := range past {
 		if p.Open() {
-			p.Decision, p.Reason = audit.ResultCancelled, "writgate was restarted before it was sent"
+			p.Decision, p.By, p.Reason = audit.ResultCancelled, "", "writgate was restarted before it was sent"
 			rec := &audit.Record{Type: audit.TypeDecided, CallID: p.Held.CallID, HeldSeq: p.Held.Seq, Tool: p.Held.Tool, Result: p.Decision, Error: p.Reason}
 			if _, err := g.audit.Append(rec, true); err != nil {
 				return err
@@ -107,7 +135,8 @@ func (a *Approvals) bind(g *gate, past []audit.Approval) error {
 		if err != nil || a.now().Sub(when) >= keepDecided {
 			continue
 		}
-		h := &held{record: p.Held, state: p.Decision, decided: when, reason: p.Reason, again: true}
+		h := &held{record: p.Held, state: p.Decision, decided: when, by: p.By, reason: p.Reason, again: true}
+		h.tool, h.act = g.fromLog(g.recover.Tools, p.Held)
 		switch {
 		case p.Refused != "":
 			h.state = stateRefused
@@ -155,12 +184,21 @@ func (a *Approvals) hold(ctx context.Context, h *held, invalid *mcp.CallToolResu
 			g.refused(&rec, reason{rule: "another program asked for the same action: record " + fmt.Sprint(first.record.Seq)})
 			return refusal("Refused by writgate: another program has already asked for this action. Look up whether it happened before asking for it again. Request not sent.")
 		}
-		if h.prepared.Method != first.prepared.Method || h.prepared.URL != first.prepared.URL || !bytes.Equal(h.prepared.Body, first.prepared.Body) {
+		if !h.sameRequest(first) {
 			g.refused(&rec, reason{rule: "the same action was asked for with other arguments: record " + fmt.Sprint(first.record.Seq)})
 			return refusal(fmt.Sprintf("Refused by writgate: approval %s is for a %s on the same target with other arguments. "+
 				"Ask %s for its result before asking for another one. Request not sent.", first.id(), t.Name(), ApprovalTool))
 		}
-		return a.answer(first)
+		g.refused(&rec, reason{rule: "the same call was asked for before, and answered with how that one stands: record " + fmt.Sprint(first.record.Seq)})
+		res := a.answer(first)
+		if key := first.prepared.IdempotencyKey; key != h.prepared.IdempotencyKey {
+			// h can have been made before, and writgate restarted since.
+			other := *res
+			other.Content = append(slices.Clone(res.Content), &mcp.TextContent{Text: fmt.Sprintf("This is about an earlier call for the same action, with another Idempotency-Key (%s). "+
+				"It says nothing about calls made before with yours.", first.prepared.SafeKey)})
+			return &other
+		}
+		return res
 	}
 
 	a.mu.Lock()
@@ -169,10 +207,14 @@ func (a *Approvals) hold(ctx context.Context, h *held, invalid *mcp.CallToolResu
 	if first != nil {
 		return repeat(first)
 	}
-	if clash != "" {
-		g.refused(&rec, reason{rule: "the Idempotency-Key is in use for another action"})
+	if clash != nil {
+		g.refused(&rec, reason{rule: "the Idempotency-Key is in use for another action: record " + fmt.Sprint(clash.record.Seq)})
+		if clash.record.Program != rec.Program {
+			return refusal(fmt.Sprintf("Refused by writgate: another program uses this Idempotency-Key (%s) for a %s with other arguments. "+
+				"Use a new Idempotency-Key for a different action. Request not sent.", h.prepared.SafeKey, t.Name()))
+		}
 		return refusal(fmt.Sprintf("Refused by writgate: this Idempotency-Key (%s) belongs to a %s with other arguments that waits for a person, approval %s. "+
-			"Use a new Idempotency-Key for a different action. Request not sent.", h.prepared.SafeKey, t.Name(), clash))
+			"Use a new Idempotency-Key for a different action. Request not sent.", h.prepared.SafeKey, t.Name(), clash.id()))
 	}
 	h.release = func() {}
 	if !t.ReadOnly() && !t.Idempotent() {
@@ -200,13 +242,20 @@ func (a *Approvals) hold(ctx context.Context, h *held, invalid *mcp.CallToolResu
 		return repeat(first)
 	}
 	defer a.mu.Unlock()
-	waiting := 0
+	h.size = len(h.prepared.URL) + len(h.prepared.Body)
+	waiting, size := 0, h.size
 	for _, o := range a.calls {
-		if o.state == stateWaiting {
+		switch o.state {
+		case stateWaiting:
 			waiting++
+			size += o.size
+		case stateApproved, stateSent:
+			if o.tool == t && o.act.same(h.act) {
+				h.before = append(h.before, before{ID: o.id(), Decided: audit.FormatTime(o.decided), By: o.by})
+			}
 		}
 	}
-	if a.closed || waiting >= MaxWaiting {
+	if a.closed || waiting >= MaxWaiting || size > maxHeldBytes {
 		h.release()
 		g.refused(&rec, reason{rule: "too many calls are waiting for a person"})
 		return refusal("Refused by writgate: too many calls are waiting for a person already. Try again once some are decided. Request not sent.")
@@ -218,17 +267,17 @@ func (a *Approvals) hold(ctx context.Context, h *held, invalid *mcp.CallToolResu
 		g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
 		return refusal(refusedMessage)
 	}
-	a.prune()
 	a.calls = append(a.calls, h)
+	a.prune()
 	h.timer = time.AfterFunc(a.expiry, func() { a.expire(h) })
 	g.logger.Info("call held for a person", "tool", t.Name(), "approval", h.id())
 	return a.answerLocked(h)
 }
 
-// find returns the held call that h repeats, if any. Otherwise clash is the
-// number of a waiting call that has h's key for another action. a.mu is
-// held.
-func (a *Approvals) find(h *held) (first *held, clash string) {
+// find returns the held call that h repeats, if any: the one with its key,
+// or else one still open for the same action. Otherwise clash is a waiting
+// call that has h's key for another action. a.mu is held.
+func (a *Approvals) find(h *held) (first, clash *held) {
 	key := h.prepared.IdempotencyKey
 	for _, o := range slices.Backward(a.calls) {
 		if o.tool != h.tool || o.prepared == nil {
@@ -237,19 +286,26 @@ func (a *Approvals) find(h *held) (first *held, clash string) {
 		same, sameKey := o.act.same(h.act), key != "" && key == o.prepared.IdempotencyKey
 		open := o.state == stateWaiting || o.state == stateApproved
 		switch {
-		case same && open, same && sameKey && !o.again:
-			return o, ""
+		case same && sameKey && (open || !o.again):
+			return o, nil
+		case same && open:
+			first = o
 		case sameKey && open:
-			clash = o.id()
+			clash = o
 		}
+	}
+	if first != nil {
+		return first, nil
 	}
 	return nil, clash
 }
 
-// prune forgets what was decided long ago. a.mu is held.
+// prune forgets what was decided long ago, and the oldest of what takes too
+// much room. a.mu is held.
 func (a *Approvals) prune() {
-	over := -maxDecided
+	over, size := -maxDecided, 0
 	for _, h := range a.calls {
+		size += h.size
 		if !h.decided.IsZero() {
 			over++
 		}
@@ -258,8 +314,9 @@ func (a *Approvals) prune() {
 		if h.decided.IsZero() || h.state == stateApproved {
 			return false
 		}
-		if over > 0 {
+		if over > 0 || size > maxHeldBytes {
 			over--
+			size -= h.size
 			return true
 		}
 		return a.now().Sub(h.decided) >= keepDecided
@@ -291,8 +348,11 @@ func (a *Approvals) take(id, state, by, why string) (*held, error) {
 
 // record writes a decision down.
 func (a *Approvals) record(h *held, result, by, why string) error {
+	if why != "" && by != "" {
+		why = h.red.Typed("error", why)
+	}
 	_, err := a.g.audit.Append(&audit.Record{Type: audit.TypeDecided, CallID: h.id(), HeldSeq: h.record.Seq, Tool: h.record.Tool,
-		Policy: a.g.policy.Digest, Result: result, By: by, Error: why}, true)
+		Policy: a.g.policy.Digest, Result: result, By: by, Error: why, Redacted: h.red.TakePaths()}, true)
 	if err != nil {
 		a.g.logger.Error("audit log failed; refusing calls", "tool", h.record.Tool, "err", err)
 		return ErrStopped
@@ -346,21 +406,27 @@ func (a *Approvals) Approve(ctx context.Context, id, by string) error {
 		}
 	}
 	intent.Type = audit.TypeIntent
-	result := g.send(ctx, t, h.prepared, nil, h.red, h.act, &intent)
+	result, logged := g.send(ctx, t, h.prepared, nil, h.red, h.act, &intent)
+	if !logged {
+		a.finish(h, stateRefused, result, true)
+		return ErrStopped
+	}
 	a.finish(h, stateSent, result, result.IsError)
 	return nil
 }
 
 // Reject drops a waiting call. The agent is told the reason, if there is
-// one.
+// one, but not a key that is in it. The log gets it without the call's
+// marked values too: the person has just seen those.
 func (a *Approvals) Reject(id, by, why string) error {
+	why = audit.NewRedactor(nil, a.g.secrets...).Text("", why)
 	a.mu.Lock()
 	h, err := a.take(id, audit.ResultRejected, by, why)
 	a.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	err = a.record(h, audit.ResultRejected, by, audit.NewRedactor(nil, a.g.secrets...).Text("", why))
+	err = a.record(h, audit.ResultRejected, by, why)
 	a.finish(h, audit.ResultRejected, notSent(h), false)
 	return err
 }
@@ -486,5 +552,5 @@ func (a *Approvals) status(_ context.Context, req *mcp.CallToolRequest) (*mcp.Ca
 			return a.answerLocked(h), nil
 		}
 	}
-	return refusal("writgate knows no approval with this number. It forgets one a day after it was decided. Check whether the action happened before asking for it again."), nil
+	return refusal("writgate knows no approval with this number. It forgets one a day after it was decided, or earlier when there are many. Check whether the action happened before asking for it again."), nil
 }

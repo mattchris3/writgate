@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -37,6 +38,7 @@ type Redactor struct {
 	secrets secret.Set
 	keep    map[string]bool // names from the spec, which are no secrets
 	numbers map[string]bool // marked numbers, however they are written
+	loose   []string        // the values as Typed compares them
 	paths   []string
 	seen    map[string]bool // the paths, and those left out of them
 	more    int             // how many were left out
@@ -103,6 +105,33 @@ func (r *Redactor) Text(path, s string) string {
 		r.Mark(path)
 	}
 	return out
+}
+
+const withheldReason = "[not logged: it holds a marked value]"
+
+// Typed is Text for what a person typed. They write an account number in
+// groups, or in lower case, so text with a value in it in another form is
+// left out whole.
+func (r *Redactor) Typed(path, s string) string {
+	out := r.Text(path, s)
+	typed := squash(out)
+	for _, v := range r.loose {
+		if strings.Contains(typed, v) {
+			r.Mark(path)
+			return withheldReason
+		}
+	}
+	return out
+}
+
+// squash keeps the letters and digits of s, in lower case.
+func squash(s string) string {
+	return strings.Map(func(c rune) rune {
+		if unicode.IsLetter(c) || unicode.IsDigit(c) {
+			return unicode.ToLower(c)
+		}
+		return -1
+	}, s)
 }
 
 // Response builds the response part of an outcome record. cut says the
@@ -359,6 +388,9 @@ func (r *Redactor) learnAll(v any) {
 func (r *Redactor) learn(s string) {
 	if s != Marker {
 		r.secrets.Add(s)
+		if v := squash(s); len(v) >= secret.MinLen {
+			r.loose = append(r.loose, v)
+		}
 	}
 }
 

@@ -28,20 +28,21 @@ func ParseKeys(s string, inUse ...string) ([]NamedKey, error) {
 	var out []NamedKey
 	for i, part := range strings.Split(s, ",") {
 		name, key, ok := strings.Cut(strings.TrimSpace(part), "=")
-		// The text itself isn't repeated: it can be a key.
+		// Nothing of the text is repeated, not even the name: with the two
+		// swapped, or a key that ends in "=", that is the key.
 		switch {
 		case !ok || !keyName.MatchString(name):
 			return nil, fmt.Errorf("entry %d is not name=key, with a name of letters, digits and . _ @ -", i+1)
 		case len(key) < MinHTTPKey:
-			return nil, fmt.Errorf("the key of %s must be at least %d characters", name, MinHTTPKey)
+			return nil, fmt.Errorf("the key in entry %d must be at least %d characters", i+1, MinHTTPKey)
 		case strings.ContainsFunc(key, func(r rune) bool { return r <= ' ' || r > '~' }):
-			return nil, fmt.Errorf("the key of %s has a space or a character outside ASCII", name)
+			return nil, fmt.Errorf("the key in entry %d has a space or a character outside ASCII", i+1)
 		case slices.Contains(inUse, key):
-			return nil, fmt.Errorf("the key of %s is also used for something else, a program or the API; it needs its own", name)
+			return nil, fmt.Errorf("the key in entry %d is also used for something else, a program or the API; it needs its own", i+1)
 		case slices.ContainsFunc(out, func(k NamedKey) bool { return strings.EqualFold(k.Name, name) }):
-			return nil, fmt.Errorf("%s is listed twice", name)
+			return nil, fmt.Errorf("entry %d has the same name as an earlier one", i+1)
 		case slices.ContainsFunc(out, func(k NamedKey) bool { return k.Key == key }):
-			return nil, fmt.Errorf("%s has the same key as another name", name)
+			return nil, fmt.Errorf("entry %d has the same key as an earlier one", i+1)
 		}
 		out = append(out, NamedKey{Name: name, Key: key})
 	}

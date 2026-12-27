@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -23,20 +26,22 @@ const ApprovalsPath = "/approvals"
 // approvalView is a held call as a person sees it. The request is the one
 // that will be sent, with nothing masked.
 type approvalView struct {
-	ID      string       `json:"id"`
-	Status  string       `json:"status"`
-	Tool    string       `json:"tool"`
-	Program string       `json:"program,omitempty"` // whose key it came with
-	Client  string       `json:"client,omitempty"`  // what the agent called itself
-	Rule    string       `json:"rule"`
-	Record  uint64       `json:"record"` // its place in the audit log
-	Asked   string       `json:"asked"`
-	Expires string       `json:"expires,omitempty"`
-	Request *requestView `json:"request,omitempty"` // left out for one from before a restart
-	Decided string       `json:"decided,omitempty"`
-	By      string       `json:"by,omitempty"`
-	Reason  string       `json:"reason,omitempty"`
-	Answer  string       `json:"answer,omitempty"` // what the agent is told
+	ID      string `json:"id"`
+	Status  string `json:"status"`
+	Tool    string `json:"tool"`
+	Program string `json:"program,omitempty"` // whose key it came with
+	Client  string `json:"client,omitempty"`  // what the agent called itself
+	Rule    string `json:"rule"`
+	Record  uint64 `json:"record"` // its place in the audit log
+	Asked   string `json:"asked"`
+	Expires string `json:"expires,omitempty"`
+	// ApprovedBefore are the approvals of the same action in the last day.
+	ApprovedBefore []before     `json:"approved_before,omitempty"`
+	Request        *requestView `json:"request,omitempty"` // left out for one from before a restart
+	Decided        string       `json:"decided,omitempty"`
+	By             string       `json:"by,omitempty"`
+	Reason         string       `json:"reason,omitempty"`
+	Answer         string       `json:"answer,omitempty"` // what the agent is told
 }
 
 type requestView struct {
@@ -52,7 +57,7 @@ type requestView struct {
 // view describes h. a.mu is held.
 func (a *Approvals) view(h *held) approvalView {
 	v := approvalView{ID: h.id(), Status: h.state, Tool: h.record.Tool, Program: h.record.Program, Client: h.record.Client, Rule: h.record.Rule, Record: h.record.Seq,
-		Asked: h.record.Time, Expires: h.record.Expires, By: h.by, Reason: h.reason}
+		Asked: h.record.Time, Expires: h.record.Expires, By: h.by, Reason: h.reason, ApprovedBefore: h.before}
 	if p := h.prepared; p != nil {
 		v.Request = &requestView{Method: p.Method, URL: p.URL, Headers: map[string]string{}, Body: p.Body, NotGiven: h.tool.NotGiven(p.Args)}
 		for name := range p.Header {
@@ -191,7 +196,26 @@ func reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store") // customer data
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(v)
+	_, _ = io.WriteString(w, visible(buf.String()))
+}
+
+// visible escapes the characters in JSON that don't show, or that change
+// how the text around them does, so that a terminal can't mislead the person
+// who reads it. The value stays the same.
+func visible(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r < 0x80 || r != 0x2800 && !unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp, unicode.Other_Default_Ignorable_Code_Point) {
+			b.WriteRune(r)
+			continue
+		}
+		for _, u := range utf16.Encode([]rune{r}) {
+			fmt.Fprintf(&b, "\\u%04x", u)
+		}
+	}
+	return b.String()
 }
