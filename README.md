@@ -12,6 +12,7 @@ It's built for teams that own an API, such as a fintech exposing a payments API,
 
 - **Point it at your OpenAPI spec.** Each operation becomes one MCP tool with a typed input schema. Writes are marked destructive.
 - **Set a policy.** Allow or deny tools by name. Deny is the default and deny always wins. Denied tools are hidden from the agent.
+- **Ask a person.** Put a tool on the `ask` list and each call waits until someone approves it.
 - **Every call is written down.** An intent record goes to disk before the request and an outcome record after it. No record, no action. Secrets are masked.
 - **Verify and recover.** `writgate audit verify` checks the hash chain and checkpoints. `writgate audit recover` settles interrupted calls by Idempotency-Key.
 
@@ -180,6 +181,30 @@ claude mcp add --transport http payments http://127.0.0.1:8080/mcp \
 - When a client hangs up or cancels, its call is cancelled and the result counts as unknown. Keep `--timeout` (30 seconds) shorter than the client's own, because a client that gives up without saying so isn't noticed.
 - On Ctrl-C or SIGTERM, calls in flight get 30 seconds to finish, so their outcomes are recorded.
 
+### Ask a person first
+
+Put a tool on the `ask` list and writgate holds each call until a person approves it:
+
+```yaml
+# writgate.yaml
+allow: [readonly]
+ask:   [create_refund]
+```
+
+```sh
+export WRITGATE_APPROVER_KEYS="matthew=$(openssl rand -hex 24),anna=$(openssl rand -hex 24)"
+```
+
+The agent is told at once that its call is waiting, with an approval number, and asks the `get_approval` tool for the result. People decide at `--approvals-listen` (default `127.0.0.1:8090`), each with their own key:
+
+```sh
+curl -H "Authorization: Bearer $KEY" "http://127.0.0.1:8090/approvals?status=waiting"
+curl -H "Authorization: Bearer $KEY" -X POST http://127.0.0.1:8090/approvals/$ID/approve
+curl -H "Authorization: Bearer $KEY" -X POST http://127.0.0.1:8090/approvals/$ID/reject -d '{"reason":"wrong customer"}'
+```
+
+They see the exact request, and writgate sends that one, once. The log records whose key approved it, and `audit verify` fails if the approval is missing or the request differs. Waiting calls are dropped after 24 hours (`--approval-expiry`) and when writgate stops.
+
 ### Audit log
 
 Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `--audit-log` to put it elsewhere.
@@ -254,7 +279,7 @@ deny:  [cancel_*]
 
 - A rule is a tool name, with `*` as a wildcard, or one of the groups `readonly` and `destructive`. Groups come from what the operation does (its HTTP method), not from its name.
 - **Deny by default.** A tool no `allow` rule matches is denied. With no `--policy`, only `readonly` tools are allowed.
-- **Deny wins** over allow, whatever the order.
+- **Deny wins** over `ask`, and `ask` over `allow`, whatever the order.
 - A denied tool is left out of `tools/list`. Calling it anyway returns "Denied by writgate policy: <tool> is not allowed" and sends nothing to the API.
 - A mistake in the file (an unknown key such as `alow:`, a missing `allow` list, a rule that matches no tool, a second YAML document) stops writgate at startup.
 

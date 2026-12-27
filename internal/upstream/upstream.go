@@ -198,7 +198,7 @@ func (c *Client) Prepare(t *tools.Tool, rawArgs json.RawMessage) (*Prepared, *mc
 	}
 
 	var body []byte
-	if hasBody {
+	if hasBody || t.BodyRequired {
 		payload := any(fields)
 		if whole != nil {
 			payload = whole

@@ -637,6 +637,36 @@ paths:
 	}
 }
 
+func TestNotGiven(t *testing.T) {
+	doc, err := openapi.Load([]byte(`{"openapi":"3.1.0","info":{"title":"t","version":"1"},"paths":{"/pay":{"post":{"operationId":"pay",
+		"parameters":[{"name":"note","in":"query","schema":{"type":"string"}}],
+		"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
+			"note":{"type":"string"},"amount":{"type":["integer","null"],"description":"Omit for all."}}}}}},
+		"responses":{"200":{"description":"ok"}}}}}}`), openapi.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, _, err := Build(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// note is in both places, so the body is one argument.
+	for args, want := range map[string]string{
+		`{}`:                     `map[body: note:]`,
+		`{"note":"a","body":{}}`: `map[body.amount:Omit for all. body.note:]`,
+		`{"note":"a","body":{"amount":null,"note":"b"}}`: `map[body.amount:Omit for all.]`,
+		`{"note":"a","body":{"amount":0,"note":""}}`:     `map[]`,
+	} {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(args), &m); err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(ts[0].NotGiven(m)); got != want {
+			t.Errorf("%s: %s, want %s", args, got, want)
+		}
+	}
+}
+
 func TestFindKnowsARenamedTool(t *testing.T) {
 	ts := load(t, "payments.openapi.json")
 	for _, tt := range []struct{ name, method, url, want string }{

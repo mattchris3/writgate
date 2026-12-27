@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 )
 
 // Report is the result of verifying a log.
@@ -31,6 +32,8 @@ type Report struct {
 	// Each has only its request, tool and action, and a key comes
 	// once for each tool.
 	Spent []Record
+	// Approvals are the calls that were held for a person, oldest first.
+	Approvals []Approval
 	// CutOff says the last line has no newline: a write was interrupted. It
 	// is removed the next time writgate opens the log.
 	CutOff bool
@@ -41,6 +44,25 @@ type Found struct {
 	Intent Record
 	Detail string // what the API has for it
 	Told   string // when an agent was first told, or ""
+}
+
+// Approval is a call that was held for a person, and what became of it.
+type Approval struct {
+	Held     Record
+	Decision string // a decided record's result, or "" while it waits
+	Reason   string // why, if a reason was given
+	Time     string // of the newest record about it
+	// Refused is the rule that stopped an approved call from being sent
+	// after all, or "".
+	Refused string
+	Sent    bool   // the approved call has an intent
+	Result  string // what is known of the sent call: "" is nothing yet
+	Status  int    // the API's HTTP status, if it answered
+}
+
+// Open reports whether the call could still be sent.
+func (a Approval) Open() bool {
+	return a.Decision == "" || a.Decision == ResultApproved && !a.Sent && a.Refused == ""
 }
 
 // OK reports whether the log is intact.
@@ -64,7 +86,8 @@ func (p Problem) String() string {
 // Verify reads a log and, when checkpoints is not nil, its checkpoints. It
 // checks that every record is numbered in order and carries the hash of
 // the line before it, that every checkpoint still matches the record it
-// names, and that every outcome answers a real intent.
+// names, that every outcome answers a real intent, and that every
+// call that needed a person was sent once, as it was approved.
 //
 // The error is for input that can't be read; tampering is reported in the
 // Report.
@@ -77,6 +100,9 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 	spent := map[string]bool{}     // by toolKey
 	told := map[string]string{}    // when an agent was told a call with this key was applied
 	var order []uint64
+	held := map[uint64]*Approval{}   // by the seq of the held record
+	sentAs := map[uint64]*Approval{} // by the seq of the intent
+	var waited []uint64
 
 	spend := func(r Record) {
 		id := toolKey(r)
@@ -124,6 +150,31 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 		case TypeIntent:
 			open[n], unknown[n] = r, r
 			order = append(order, n)
+			if r.HeldSeq == 0 && !strings.HasPrefix(r.Rule, askRule) {
+				break
+			}
+			a := held[r.HeldSeq]
+			if what := mismatch(a, r); what != "" {
+				rep.problem(n, n, what)
+				break
+			}
+			a.Sent, a.Time = true, r.Time
+			sentAs[n] = a
+		case TypeHeld:
+			held[n] = &Approval{Held: r, Time: r.Time}
+			waited = append(waited, n)
+		case TypeDecided:
+			a := held[r.HeldSeq]
+			switch {
+			case a == nil || a.Held.CallID != r.CallID:
+				rep.problem(n, n, fmt.Sprintf("decides on record %d, which isn't a held call with the same number", r.HeldSeq))
+			case !a.Open() || a.Decision != "" && r.Result != ResultCancelled:
+				rep.problem(n, n, fmt.Sprintf("decides on record %d, which was already decided", r.HeldSeq))
+			case r.By == "" && (r.Result == ResultApproved || r.Result == ResultRejected):
+				rep.problem(n, n, fmt.Sprintf("says record %d was %s, but not by whom", r.HeldSeq, r.Result))
+			default:
+				a.Decision, a.Reason, a.Time = r.Result, r.Error, r.Time
+			}
 		case TypeOutcome:
 			intent, ok := open[r.IntentSeq]
 			if !ok || intent.CallID != r.CallID {
@@ -131,6 +182,12 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 				break
 			}
 			delete(open, r.IntentSeq)
+			if a := sentAs[r.IntentSeq]; a != nil {
+				a.Result, a.Time = r.Result, r.Time
+				if r.Response != nil {
+					a.Status = r.Response.Status
+				}
+			}
 			if r.Result != ResultUnknown {
 				delete(unknown, r.IntentSeq)
 			}
@@ -138,6 +195,13 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 				spend(intent)
 			}
 		case TypeDenied:
+			if r.HeldSeq != 0 {
+				if a := held[r.HeldSeq]; a == nil || a.Held.CallID != r.CallID || a.Decision != ResultApproved || !a.Open() {
+					rep.problem(n, n, fmt.Sprintf("refuses the approved call of record %d, which isn't one that was still to be sent", r.HeldSeq))
+				} else {
+					a.Refused, a.Time = r.Rule, r.Time
+				}
+			}
 			// Several tries with one key are one call to the agent.
 			if f, ok := found[r.IntentSeq]; ok {
 				if f.Told == "" {
@@ -155,6 +219,9 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 			}
 			if r.Result != ResultUnknown {
 				delete(unknown, r.IntentSeq)
+			}
+			if a := sentAs[r.IntentSeq]; a != nil {
+				a.Result = r.Result
 			}
 			// Without a lookup it was settled by a retry the agent made.
 			if r.Result == ResultApplied && (r.Request != nil || r.Rule == RulePerson) && intent.Request != nil {
@@ -174,12 +241,39 @@ func Verify(log, checkpoints io.Reader) (*Report, error) {
 		}
 	}
 
+	for _, n := range waited {
+		rep.Approvals = append(rep.Approvals, *held[n])
+	}
+
 	if checkpoints != nil {
 		if err := rep.checkpoints(checkpoints, hashes, last); err != nil {
 			return nil, err
 		}
 	}
 	return rep, nil
+}
+
+// askRule starts the rule of a call that needs a person.
+const askRule = "ask "
+
+// mismatch says why an intent is not what a person approved, or "".
+func mismatch(a *Approval, intent Record) string {
+	switch {
+	case intent.HeldSeq == 0:
+		return "was sent without the approval its rule asks for"
+	case a == nil || a.Held.CallID != intent.CallID:
+		return fmt.Sprintf("was sent for the approval of record %d, which isn't a held call with the same number", intent.HeldSeq)
+	case a.Sent:
+		return fmt.Sprintf("was sent again for the approval of record %d, which counts once", intent.HeldSeq)
+	case a.Decision != ResultApproved || a.Refused != "":
+		return fmt.Sprintf("was sent, but record %d has no approval", intent.HeldSeq)
+	}
+	h := a.Held
+	if h.Tool != intent.Tool || h.Action != intent.Action || !bytes.Equal(h.Arguments, intent.Arguments) ||
+		h.Request == nil || intent.Request == nil || *h.Request != *intent.Request {
+		return fmt.Sprintf("is not the request that was approved in record %d", intent.HeldSeq)
+	}
+	return ""
 }
 
 // toolKey names a call by its tool and Idempotency-Key, or is "" when it

@@ -114,6 +114,18 @@ func TestCreateRefundRequest(t *testing.T) {
 	}
 }
 
+// A refund of everything gives no body field, and the API still needs a body.
+func TestARequiredBodyIsSentWithoutFields(t *testing.T) {
+	ts := paymentTools(t)
+	rec, c := setup(t, 201, `{"id":"re_1"}`, "")
+	if res := c.Call(context.Background(), ts["create_refund"], json.RawMessage(`{"charge_id":"ch_1","Idempotency-Key":"k-1"}`)); res.IsError {
+		t.Fatal(text(t, res))
+	}
+	if got := rec.calls[0]; got.body != "{}" || got.header.Get("Content-Type") != "application/json" {
+		t.Errorf("body = %q, headers = %v", got.body, got.header)
+	}
+}
+
 func TestQueryAndBasePath(t *testing.T) {
 	ts := paymentTools(t)
 	rec, c := setup(t, 200, `{"data":[],"has_more":false}`, "/v1/")

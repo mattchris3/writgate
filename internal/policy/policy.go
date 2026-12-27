@@ -1,6 +1,7 @@
 // Package policy decides which tools an agent may call. It implements
-// docs/SPEC.md section 4: allow and deny lists of tool-name patterns and the
-// groups "readonly" and "destructive", deny by default, and deny wins.
+// docs/SPEC.md section 4: allow, ask and deny lists of tool-name patterns and
+// the groups "readonly" and "destructive". Deny is the default, deny beats ask,
+// and ask beats allow.
 package policy
 
 import (
@@ -35,20 +36,24 @@ const (
 // Policy is a parsed writgate.yaml.
 type Policy struct {
 	Allow []string
+	Ask   []string // each call waits for a person
 	Deny  []string
 	// Digest identifies the policy in the audit log: "sha256:<hex>" of the
 	// file it was parsed from, or "default" for the built-in policy.
 	Digest string
 }
 
-// Decision is the result of checking one tool. Rule is written to the audit
+// Decision is the result of checking one tool: allowed, ask a person, or
+// neither. Allowed is false when Ask is true, so code that only looks at
+// Allowed sends nothing. Rule is written to the audit
 // log, so a reader can see why a call was allowed or denied.
 type Decision struct {
 	Allowed bool
-	// Rule is the rule that decided, as "allow <rule>" or "deny <rule>",
+	// Rule is the rule that decided, as "allow <rule>", "ask <rule>" or "deny <rule>",
 	// e.g. "deny cancel_*" or "allow readonly". When no rule matches it is
 	// "default deny".
 	Rule string
+	Ask  bool
 }
 
 // Default is the policy used when no --policy file is given: only readonly
@@ -74,6 +79,7 @@ func Load(path string) (*Policy, error) {
 // told apart from an empty one.
 type file struct {
 	Allow *[]string `yaml:"allow"`
+	Ask   []string  `yaml:"ask"`
 	Deny  []string  `yaml:"deny"`
 }
 
@@ -98,7 +104,7 @@ func Parse(data []byte) (*Policy, error) {
 			return nil, errors.New("the policy is empty")
 		}
 		// yaml reports a typo as "field alow not found in type policy.file".
-		msg := unknownField.ReplaceAllString(err.Error(), `unknown key "$1": expected allow or deny`)
+		msg := unknownField.ReplaceAllString(err.Error(), `unknown key "$1": expected allow, ask or deny`)
 		return nil, errors.New(strings.TrimPrefix(msg, "yaml: "))
 	}
 	// A second document would be ignored, and its deny list with it.
@@ -109,8 +115,11 @@ func Parse(data []byte) (*Policy, error) {
 		return nil, errors.New(`no "allow" list: nothing is allowed unless a rule allows it`)
 	}
 	sum := sha256.Sum256(data)
-	p := &Policy{Allow: *f.Allow, Deny: f.Deny, Digest: "sha256:" + hex.EncodeToString(sum[:])}
+	p := &Policy{Allow: *f.Allow, Ask: f.Ask, Deny: f.Deny, Digest: "sha256:" + hex.EncodeToString(sum[:])}
 	if err := checkRules("allow", p.Allow); err != nil {
+		return nil, err
+	}
+	if err := checkRules("ask", p.Ask); err != nil {
 		return nil, err
 	}
 	if err := checkRules("deny", p.Deny); err != nil {
@@ -144,6 +153,7 @@ func Check[T Tool](p *Policy, tools []T) error {
 		}
 	}
 	find("allow", p.Allow)
+	find("ask", p.Ask)
 	find("deny", p.Deny)
 	if len(unused) > 0 {
 		return fmt.Errorf("%s: no tool has that name (`writgate tools SPEC` lists them)", strings.Join(unused, ", "))
@@ -151,13 +161,18 @@ func Check[T Tool](p *Policy, tools []T) error {
 	return nil
 }
 
-// Decide checks one tool. Deny wins over allow whatever the order, and a
-// tool no allow rule matches is denied. The rule reported is the first
-// match in list order, deny rules before allow rules.
+// Decide checks one tool. Deny wins over ask and ask over allow, whatever the
+// order in the file, and a tool no rule matches is denied. The rule reported
+// is the first match in list order, in the list that decided.
 func (p *Policy) Decide(t Tool) Decision {
 	for _, rule := range p.Deny {
 		if applies(rule, t) {
 			return Decision{Allowed: false, Rule: "deny " + rule}
+		}
+	}
+	for _, rule := range p.Ask {
+		if applies(rule, t) {
+			return Decision{Ask: true, Rule: "ask " + rule}
 		}
 	}
 	for _, rule := range p.Allow {

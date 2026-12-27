@@ -11,6 +11,7 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 | The operator, who writes the policy and runs writgate | Yes |
 | The upstream API | Yes. Its answers are taken as the truth |
 | The agent, and anything it reads | No |
+| The people who approve calls | Yes, each with a key of their own |
 | Whoever can reach the HTTP port | No, unless they hold the key |
 | Whoever can later edit the audit log file | No |
 
@@ -19,6 +20,9 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 | Threat | Defence |
 |---|---|
 | The agent calls an operation it shouldn't | Deny by default; deny wins. Denied tools are hidden, and a forced call is refused before anything is sent, and recorded. |
+| The agent makes a harmful call to a tool it may use | On the `ask` list each call waits for a person, who sees the exact request. writgate sends that request itself, once. A rejected, expired or cancelled one is never sent. |
+| The agent approves its own call | Approving needs a key the agent doesn't have, at another address. No tool can approve, reject or list. |
+| Someone removes or changes an approval in the log | `writgate audit verify` ties each call that needed a person to its approval, and to the request that was approved. |
 | An argument turns an allowed call into another operation | A path argument must stay one segment. One that is empty, is `.` or `..`, or holds a slash, encoded or not, is refused and nothing is sent. |
 | A typo in the policy silently allows or denies | Unknown keys, a missing `allow` list, malformed rules, rules that match no tool and a second YAML document stop writgate at startup. |
 | The agent gets hold of the API key | The key is read from an environment variable by writgate only. It is never a tool argument, never written to the log, and removed from any result that repeats it. |
@@ -35,8 +39,11 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 
 ## What it does not do
 
-- **It does not judge arguments.** A tool is allowed or not. If `create_refund` is allowed, any refund the API accepts goes through. Limits on values, such as a refund cap, and an approval step are planned, not built.
+- **It does not judge arguments.** A tool is allowed or not. If `create_refund` is allowed, any refund the API accepts goes through. Limits on values, such as a refund cap, are planned, not built. Put a tool on the `ask` list when a person should judge each call.
 - **It does not stop a misled agent from misusing an allowed tool.** Prompt injection can still cause a bad, permitted call. The policy bounds the damage, and the log shows what happened.
+- **An approval is as good as the person's attention.** writgate shows the request, not whether it is right. The agent's reasons can be wrong or made up.
+- **The log shows whose key approved, not who held it.** Keep the approvers' keys where the agent can't read them. An agent on the same machine, such as one that starts writgate over stdio, may be able to read its configuration. Then run writgate elsewhere, over HTTP.
+- **An approval is not a lock.** What the person looked at, such as a balance, can change before they decide. The API has to refuse a request that no longer fits.
 - **The log is tamper-evident, not tamper-proof.** Someone who can rewrite the log and every copy of the checkpoints leaves no trace. With the checkpoints file on the same disk, that is anyone with write access to the machine. Send the stderr copy to a log collector that machine can't rewrite.
 - **Records after the newest checkpoint can be removed unnoticed.** By default that is at most 100 records or 60 seconds of them.
 - **The guard against paying twice lives in one writgate.** Two instances don't see each other's calls. It also relies on the spec: an optional argument that changes what a call acts on is not compared, and a required reason that is worded differently makes a new action, unless `x-writgate-identity` names the arguments that count. Text is compared as written, so `GBP` and `gbp` are two actions, and so are the same order lines in another order.
@@ -52,7 +59,7 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 - **It trusts the API.** If the API reports a refund that didn't happen, or hides one that did, recovery records the wrong answer.
 - **APIs with no lookup by Idempotency-Key can't be recovered automatically.** Those calls stay "unknown" until a person records what happened with `writgate audit settle`.
 - **The client name in the log is a label.** It is whatever the agent called itself.
-- **HTTP has one shared key and no TLS.** Everyone with the key is the same caller. Put TLS in front before listening beyond localhost. Per-user identity (OAuth) is not built.
+- **HTTP has one shared key for agents and no TLS.** Every agent with the key is the same caller, and can ask for the result of an approval whose number it knows. What people see at the approvals address is not masked. Put TLS in front before listening beyond localhost. Per-user identity (OAuth) is not built.
 - **Refused HTTP requests are not in the audit log.** A 401 or 403 never became a tool call. Use the access log of whatever sits in front.
 - **Text that only hints at a marked field can slip through.** A value is recognised in JSON, and after the field's name and a `:`, `=` or `>`; not in a filter such as `email eq '...'`.
 - **Very large webs of schemas make startup slow.** Dozens of schemas that all refer to each other can take minutes and gigabytes.

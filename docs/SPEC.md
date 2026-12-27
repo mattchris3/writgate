@@ -33,9 +33,9 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
 
 ## 4. Permissions (05)
 
-- A YAML file passed with `--policy writgate.yaml`, containing `allow:` and `deny:` lists.
+- A YAML file passed with `--policy writgate.yaml`, containing `allow:`, `ask:` and `deny:` lists.
 - Rules match **tool names** with `*` wildcards, plus the groups `readonly` and `destructive`.
-- **Deny by default.** With no policy file, only `readonly` tools are allowed. **Deny wins** over allow, whatever the order.
+- **Deny by default.** With no policy file, only `readonly` tools are allowed. **Deny wins** over ask, and ask over allow, whatever the order. A tool on the `ask` list is held for a person (section 9). A writgate from before `ask` refuses to start on a policy that has it.
 - A rule that matches no tool stops writgate at startup (the groups may match nothing), and so does a second YAML document.
 - Denied tools are left out of `tools/list`. A forced call returns "Denied by writgate policy: <tool> is not allowed" and is audited.
 - One policy per instance. The upstream API key comes only from an env var.
@@ -52,9 +52,10 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
 ## 6. Audit log (06)
 
 - **Format and destination:** JSON Lines through a **sink interface**. v0.1 ships a file sink (`--audit-log path`) and a sink for any writer. `serve` takes only a file: recovery has to read the log back. A Postgres sink (`--audit-postgres`) comes in week 3.
-- **Record fields:** every record has `v` (format version, 1), `seq`, `time` (UTC, milliseconds), `type` (`intent` / `outcome` / `denied` / `recovered`), `call_id` (UUIDv7), `tool`, and last `prev`, the SHA-256 of the previous line's exact bytes.
+- **Record fields:** every record has `v` (format version, 1), `seq`, `time` (UTC, milliseconds), `type` (`intent` / `outcome` / `denied` / `recovered` / `held` / `decided`), `call_id` (UUIDv7), `tool`, and last `prev`, the SHA-256 of the previous line's exact bytes.
   - `intent` and `denied` add `client` (the MCP client's name and version, or over HTTP its User-Agent when it sent neither; a label, not a verified identity), `arguments`, `rule` (the policy rule that decided) and `policy` (digest of the policy file).
   - `intent` adds `request`: `method`, `url`, `idempotency_key`; and for a write `action`, a hash that is the same for every wording of the same action. It is keyed with the API key and the tool's input schema, so it can't be used to guess a sensitive value, and left out when there is no API key.
+  - `held` and `decided` are written for a call that needs a person (section 9), and its `intent` then adds `held_seq`.
   - `denied` adds `intent_seq` when an earlier call is the reason.
   - `outcome` adds `intent_seq`, `result`, `duration_ms`, and `response`: `status`, `bytes`, `truncated`, and the body as `body` (JSON, up to 16 KB) or `body_text` (anything else, cut to 16 KB).
   - `result` is `completed` (a response came back), `not_sent` (the request never left: invalid arguments, or no connection to the API) or `unknown` (sent, and no response came back, or a write was answered with a 3xx, 5xx or 408). `error` says why for the last two.
@@ -87,7 +88,7 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
   - **Head-hash checkpoints:** `{"v", "time", "seq", "hash"}`, saying record `seq` had this hash at this time. They are appended to a separate file (`--audit-checkpoints`, by default `<log>.checkpoints.jsonl` next to the log) and printed to stderr (Cloud Logging with a retention lock; Postgres later). One is written every 100 records (`--checkpoint-every`), 60 s after a record that has none (`--checkpoint-interval`), and at shutdown. A checkpoint that can't be written stops the log.
   - The chain catches an edited, removed, added or reordered record. Checkpoints catch what it can't: a log rewritten from some point on with every hash recomputed, or cut short. Records after the newest checkpoint can still be removed from the end unnoticed, and checkpoints kept on the same disk only stop someone who can't rewrite both files; keep the stderr copy somewhere else.
   - **One writer:** the log file is locked while writgate runs, so a second writgate on the same log refuses to start.
-  - **Verify:** `writgate audit verify [--checkpoints FILE] [LOG]` checks the chain, every checkpoint, and that each outcome answers a real intent. It names the records affected, lists "result unknown" calls, and exits 1 if the log isn't intact. It only reads, so it can run while writgate serves.
+  - **Verify:** `writgate audit verify [--checkpoints FILE] [LOG]` checks the chain, every checkpoint, and that each outcome answers a real intent, and that each call that needed a person was approved, once, exactly as it was sent. It names the records affected, lists "result unknown" calls, and exits 1 if the log isn't intact. It only reads, so it can run while writgate serves.
 
 ## 7. Demo target: payments API (08)
 
@@ -126,9 +127,29 @@ A FastAPI (async) app with PostgreSQL and Redis, built separately (P1.12).
 - **Release:** a `v0.1.0` tag and `go install github.com/mattchris3/writgate@v0.1.0`. Binaries and a Docker image come in week 3.
 - **Target:** 1 Dec 2026, a target rather than a cutoff. It ships when all of the above is true.
 
+## 9. Ask a person
+
+A tool on the policy's `ask` list can be called, but each call waits until a person approves it.
+
+- **The agent gets an answer at once:** "waiting for a person", with an approval number, which is the call's `call_id`. It also comes as `structuredContent` (`status`, `approval_id`, `expires`). Nothing has been sent. The tool's description says that this will happen.
+- **`get_approval`** is a tool writgate adds when the policy has an `ask` list. With the number it returns the call's own result once that was sent, or why it wasn't: rejected (with the person's reason), expired, or cancelled. It reads writgate's memory, so it is not in the audit log, but it counts towards `--max-calls`. It can't approve, reject or list. A spec with a tool of that name stops writgate at startup.
+- **writgate sends the request itself,** exactly as it was when it was held. It is kept in memory only. A person sees the method, URL, headers and body with nothing masked, but not the API key. `not_given` lists the arguments the agent left out, with what the API says about each, because leaving out an amount can mean all of it.
+- **People decide at an address of their own,** `--approvals-listen` (default `127.0.0.1:8090`), whichever transport the agent uses:
+  - `GET /approvals` lists the calls held in the last day, newest first; `?status=waiting` filters. `GET /approvals/{id}` shows one.
+  - `POST /approvals/{id}/approve` sends it and answers once the API has. `POST /approvals/{id}/reject` drops it, with an optional body `{"reason": "..."}` of up to 500 characters that the agent is told.
+  - A second decision gets a 409. The first one counts, also when they arrive at the same moment.
+- **Keys:** `WRITGATE_APPROVER_KEYS` holds `name=key,name=key`, one key for each person. Each is at least 16 characters and different from the others, from `WRITGATE_HTTP_KEY` and from the API key. Without it a policy with an `ask` list stops writgate at startup. The agent's key gets a 401 here, and an approver's key a 401 at the agent's address.
+- **Time:** a call nobody decides on is dropped after `--approval-expiry` (default 24 hours). When writgate stops, the calls still waiting are cancelled, and after a crash the next start does so. Over stdio it stops when the agent's session ends. At most 200 calls wait at once.
+- **The same call again** gets the first one's number while that waits, also under a new Idempotency-Key, and its result afterwards when it has the same key and was accepted or rejected. The same action (section 6) with other arguments is refused while the first waits. A call that would be refused because of an earlier unknown result is refused before a person is asked, and that is checked again when it is approved.
+- **Records,** all with the same `call_id`:
+  - `held`: what an `intent` has, plus `expires`. It is on disk before the agent gets the number.
+  - `decided`: `held_seq`, `result` (`approved`, `rejected`, `expired` or `cancelled`), `by` (whose key it was) and the reason in `error`. An approval is on disk before anything is sent.
+  - Then the usual `intent`, with `held_seq`, and `outcome`; or `denied`, with `held_seq`, when an approved call is not sent after all.
+- **`audit verify`** reports a call whose rule asks for a person and that has no approval before it, was sent twice for one, or isn't the request that was approved. It lists the calls still waiting.
+
 ## Later (not v0.1)
 
-- **Week 3:** undo / compensating actions, the "needs approval" state, argument-value limits (e.g. refund caps), the Postgres audit sink, the ledger module and endpoints, the Cloud Run deploy, binaries and a Docker image.
+- **Week 3:** undo / compensating actions, argument-value limits (e.g. refund caps), the Postgres audit sink, the ledger module and endpoints, the Cloud Run deploy, binaries and a Docker image.
 - **Later still:**
   - The retail POS demo and a GitHub Pages docs site.
   - Extra README diagrams beyond the hero.

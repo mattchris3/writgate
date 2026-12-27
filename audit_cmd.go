@@ -285,6 +285,15 @@ func printReport(w io.Writer, logPath, cpPath string, hasCheckpoints bool, rep *
 			}
 		}
 	}
+	if len(rep.Approvals) > 0 {
+		sent := 0
+		for _, a := range rep.Approvals {
+			if a.Sent {
+				sent++
+			}
+		}
+		fmt.Fprintf(w, "approvals:   %d calls were held for a person, %d approved and sent\n", len(rep.Approvals), sent)
+	}
 	if rep.CutOff {
 		fmt.Fprintln(w, "note:        the last line is cut off (a write was interrupted); writgate removes it at its next start")
 	}
@@ -302,6 +311,13 @@ func printReport(w io.Writer, logPath, cpPath string, hasCheckpoints bool, rep *
 				key = "Idempotency-Key " + r.Request.IdempotencyKey
 			}
 			fmt.Fprintf(w, "  record %d  %s  %s  %s  call %s\n", r.Seq, r.Time, r.Tool, key, r.CallID)
+		}
+	}
+	waiting := slices.DeleteFunc(slices.Clone(rep.Approvals), func(a audit.Approval) bool { return !a.Open() })
+	if len(waiting) > 0 {
+		fmt.Fprintf(w, "\nwaiting for a person, %d call(s):\n", len(waiting))
+		for _, a := range waiting {
+			fmt.Fprintf(w, "  record %d  %s  %s  expires %s  approval %s\n", a.Held.Seq, a.Held.Time, a.Held.Tool, a.Held.Expires, a.Held.CallID)
 		}
 	}
 	if rep.OK() {

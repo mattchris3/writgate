@@ -34,6 +34,10 @@ const apiKeyEnv = "WRITGATE_UPSTREAM_API_KEY"
 // the upstream key, it is only ever read from the environment.
 const httpKeyEnv = "WRITGATE_HTTP_KEY"
 
+// approverKeysEnv holds the keys of the people who approve calls, as
+// "name=key,name=key".
+const approverKeysEnv = "WRITGATE_APPROVER_KEYS"
+
 // defaultAuditLog is where the audit log goes when --audit-log isn't given.
 // There is no way to serve without one.
 const defaultAuditLog = "writgate.audit.jsonl"
@@ -47,8 +51,8 @@ func runServe(args []string, stderr io.Writer) int {
 	spec := fs.String("spec", "", "OpenAPI 3.0/3.1 spec file (required)")
 	up := fs.String("upstream", "", "base URL of the API, e.g. https://api.example.com (required)")
 	transport := fs.String("transport", "stdio", "MCP transport: stdio or http")
-	listen := fs.String("listen", "127.0.0.1:8080", "address to listen on with --transport http")
-	policyFile := fs.String("policy", "", "policy file with allow and deny lists (default: only readonly tools)")
+	listenOn := fs.String("listen", "127.0.0.1:8080", "address to listen on with --transport http")
+	policyFile := fs.String("policy", "", "policy file with allow, ask and deny lists (default: only readonly tools)")
 	auditPath := fs.String("audit-log", defaultAuditLog, `audit log file, or "-" for stdout`)
 	cpPath := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
 	cpEvery := fs.Int("checkpoint-every", 100, "write a checkpoint after this many audit records")
@@ -56,11 +60,14 @@ func runServe(args []string, stderr io.Writer) int {
 	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each upstream request")
 	maxCalls := fs.Int("max-calls", 600, "most tool calls a minute, from all clients together; 0 for no limit")
+	approveOn := fs.String("approvals-listen", "127.0.0.1:8090", "address where people approve calls, when the policy has an ask list")
+	expiry := fs.Duration("approval-expiry", server.DefaultApprovalExpiry, "how long a call waits for a person before it is dropped")
 	verbose := fs.Bool("v", false, "log each tool decision to stderr")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: %s=... writgate serve --spec FILE --upstream URL [flags]\n\n", apiKeyEnv)
 		fs.PrintDefaults()
 		fmt.Fprintf(stderr, "\nWith --transport http, clients must send the key in %s as a bearer token.\n", httpKeyEnv)
+		fmt.Fprintf(stderr, "A policy with an ask list needs the keys of the people who approve in %s, as name=key,name=key.\n", approverKeysEnv)
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -109,6 +116,10 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "writgate: --max-calls must not be negative")
 		return 2
 	}
+	if *expiry <= 0 {
+		fmt.Fprintln(stderr, "writgate: --approval-expiry must be positive")
+		return 2
+	}
 	opts := audit.Options{
 		Every:    *cpEvery,
 		Interval: *cpInterval,
@@ -128,7 +139,34 @@ func runServe(args []string, stderr io.Writer) int {
 	if *transport == "stdio" {
 		cancelled = ctx
 	}
-	srv, log, err := buildServer(ctx, cancelled, *spec, *up, *policyFile, *auditPath, *cpPath, opts, *remote, *timeout, *maxCalls, secrets, logger)
+	// The policy is read first: a mistake in it should stop the server
+	// before anything else happens.
+	pol := policy.Default()
+	if *policyFile != "" {
+		var err error
+		if pol, err = policy.Load(*policyFile); err != nil {
+			fmt.Fprintf(stderr, "writgate: %v\n", err)
+			return 1
+		}
+	}
+	var people http.Handler
+	var approvals *server.Approvals
+	if len(pol.Ask) > 0 {
+		approvers, err := server.ParseApprovers(os.Getenv(approverKeysEnv), httpKey, os.Getenv(apiKeyEnv))
+		if err != nil {
+			fmt.Fprintf(stderr, "writgate: the policy asks a person, so %s must hold the approvers' keys as name=key,name=key: %v\n", approverKeysEnv, err)
+			return 2
+		}
+		for _, a := range approvers {
+			secrets = append(secrets, a.Key)
+		}
+		approvals = server.NewApprovals(*expiry)
+		if people, err = approvals.Handler(approvers, logger); err != nil {
+			fmt.Fprintf(stderr, "writgate: %v\n", err)
+			return 2
+		}
+	}
+	srv, log, err := buildServer(ctx, cancelled, *spec, *up, pol, *policyFile, *auditPath, *cpPath, opts, *remote, *timeout, *maxCalls, secrets, approvals, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
@@ -139,8 +177,36 @@ func runServe(args []string, stderr io.Writer) int {
 		}
 	}()
 
+	if approvals != nil {
+		// If either address stops, so does the other: calls that nobody can
+		// approve shouldn't be taken.
+		var stopAll context.CancelFunc
+		ctx, stopAll = context.WithCancel(ctx)
+		ln, err := listen(*approveOn, logger)
+		if err != nil {
+			stopAll()
+			fmt.Fprintf(stderr, "writgate: approvals: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stderr, "writgate: approvals on http://%s%s\n", ln.Addr(), server.ApprovalsPath)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer stopAll()
+			if err := serveUntil(ctx, ln, people); err != nil {
+				fmt.Fprintf(stderr, "writgate: approvals: %v\n", err)
+			}
+		}()
+		// Runs before the log is closed.
+		defer func() {
+			stopAll()
+			<-done
+			approvals.Close()
+		}()
+	}
+
 	if *transport == "http" {
-		err = serveHTTP(ctx, srv, *listen, httpKey, logger, stderr)
+		err = serveHTTP(ctx, srv, *listenOn, httpKey, logger, stderr)
 	} else {
 		err = srv.Run(ctx, &mcp.StdioTransport{})
 	}
@@ -162,15 +228,28 @@ func serveHTTP(ctx context.Context, srv *mcp.Server, addr, key string, logger *s
 	if err != nil {
 		return err
 	}
+	ln, err := listen(addr, logger)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stderr, "writgate: serving MCP on http://%s%s\n", ln.Addr(), server.MCPPath)
+	return serveUntil(ctx, ln, h)
+}
+
+func listen(addr string, logger *slog.Logger) (net.Listener, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		return nil, fmt.Errorf("listen: %w", err)
 	}
 	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && !tcp.IP.IsLoopback() {
 		logger.Warn("listening beyond this machine over plain HTTP; put TLS in front", "addr", ln.Addr().String())
 	}
-	fmt.Fprintf(stderr, "writgate: serving MCP on http://%s%s\n", ln.Addr(), server.MCPPath)
+	return ln, nil
+}
 
+// serveUntil serves h until ctx is done, then lets requests in flight
+// finish.
+func serveUntil(ctx context.Context, ln net.Listener, h http.Handler) error {
 	hs := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- hs.Serve(ln) }()
@@ -187,16 +266,7 @@ func serveHTTP(ctx context.Context, srv *mcp.Server, addr, key string, logger *s
 	return nil
 }
 
-func buildServer(ctx, cancelled context.Context, spec, up, policyFile, auditPath, cpPath string, opts audit.Options, remoteRefs bool, timeout time.Duration, maxCalls int, secrets []string, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
-	// The policy is read first: a mistake in it should stop the server
-	// before anything else happens.
-	pol := policy.Default()
-	if policyFile != "" {
-		var err error
-		if pol, err = policy.Load(policyFile); err != nil {
-			return nil, nil, err
-		}
-	}
+func buildServer(ctx, cancelled context.Context, spec, up string, pol *policy.Policy, policyFile, auditPath, cpPath string, opts audit.Options, remoteRefs bool, timeout time.Duration, maxCalls int, secrets []string, approvals *server.Approvals, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
 	key := os.Getenv(apiKeyEnv)
 	if key == "" {
 		logger.Warn("no upstream API key set; requests are sent without Authorization", "env", apiKeyEnv)
@@ -255,6 +325,11 @@ func buildServer(ctx, cancelled context.Context, spec, up, policyFile, auditPath
 		_ = log.Close()
 		return nil, nil, err
 	}
+	past, err := recovery.Approvals(auditPath)
+	if err != nil {
+		_ = log.Close()
+		return nil, nil, err
+	}
 	srv, err := server.New(server.Config{
 		Name:           "writgate",
 		Version:        resolveVersion(),
@@ -269,6 +344,8 @@ func buildServer(ctx, cancelled context.Context, spec, up, policyFile, auditPath
 		Stop:           cancelled,
 		SettleAfter:    settleAfter,
 		CallsPerMinute: maxCalls,
+		Approvals:      approvals,
+		PastApprovals:  past,
 		Logger:         logger,
 	})
 	if err != nil {
