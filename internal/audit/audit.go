@@ -5,6 +5,9 @@
 // request is sent and an "outcome" after. A refused call writes one
 // "denied" record. An intent with no outcome means writgate stopped
 // between the two, so the call's result is unknown.
+//
+// A call that needs a person first writes "held", and then "decided" with the
+// person's answer. Only after an approval do the intent and outcome follow.
 package audit
 
 import (
@@ -30,6 +33,8 @@ const (
 	TypeOutcome   = "outcome"
 	TypeDenied    = "denied"
 	TypeRecovered = "recovered"
+	TypeHeld      = "held"    // a call waiting for a person
+	TypeDecided   = "decided" // what became of the wait
 )
 
 // Results of an outcome record. Whether the API accepted the call is told
@@ -47,6 +52,17 @@ const (
 	ResultNotApplied = "not_applied" // the API has no trace of the call
 )
 
+// Results of a decided record. Only an approved call is sent.
+const (
+	ResultApproved  = "approved"
+	ResultRejected  = "rejected"
+	ResultExpired   = "expired"   // nobody answered in time
+	ResultCancelled = "cancelled" // writgate stopped before it was sent
+)
+
+// FormatTime writes a time the way records do.
+func FormatTime(t time.Time) string { return t.UTC().Format(timeLayout) }
+
 // timeLayout is fixed-width UTC with milliseconds, so times line up and
 // sort as text.
 const timeLayout = "2006-01-02T15:04:05.000Z"
@@ -62,8 +78,9 @@ type Record struct {
 	Seq       uint64          `json:"seq"`                  // 1, 2, 3, ... with no gaps
 	Time      string          `json:"time"`                 //
 	Type      string          `json:"type"`                 //
-	CallID    string          `json:"call_id"`              // shared by a call's intent and outcome
+	CallID    string          `json:"call_id"`              // shared by all records of a call; the approval number
 	IntentSeq uint64          `json:"intent_seq,omitempty"` // outcome, recovered: the seq of the intent; denied: of the earlier call in the way
+	HeldSeq   uint64          `json:"held_seq,omitempty"`   // decided, and the intent or denied after it: the seq of the held record
 	Client    string          `json:"client,omitempty"`     // the MCP client, as "name/version"
 	Tool      string          `json:"tool"`                 //
 	Arguments json.RawMessage `json:"arguments,omitempty"`  // as the agent sent them, redacted
@@ -71,8 +88,10 @@ type Record struct {
 	Policy    string          `json:"policy,omitempty"`     // digest of the policy in force
 	Action    string          `json:"action,omitempty"`     // intent of a write: a keyed hash of what it acts on
 	Request   *Request        `json:"request,omitempty"`    // intent: what will be sent; recovered: the lookup
-	Result    string          `json:"result,omitempty"`     // outcome, recovered: one of the Result constants
+	Result    string          `json:"result,omitempty"`     // outcome, recovered, decided: one of the Result constants
 	Error     string          `json:"error,omitempty"`      // why there is no response, or how the result was settled
+	By        string          `json:"by,omitempty"`         // decided: whose key approved or rejected it
+	Expires   string          `json:"expires,omitempty"`    // held: when it is dropped if nobody answers
 	Duration  *int64          `json:"duration_ms,omitempty"`
 	Response  *Response       `json:"response,omitempty"` // outcome: what came back
 	Redacted  []string        `json:"redacted,omitempty"` // paths of the values replaced in this record
@@ -179,7 +198,7 @@ func (l *Log) Append(r *Record, durable bool) (seq uint64, err error) {
 	}
 	r.V, r.Seq, r.Prev = Version, l.seq+1, l.prev
 	r.Error = Shorten(r.Error, MaxText)
-	r.Time = l.now().UTC().Format(timeLayout)
+	r.Time = FormatTime(l.now())
 	line, err := encode(r)
 	if err == nil {
 		err = l.sink.Write(line, durable)
@@ -220,7 +239,7 @@ func (l *Log) checkpoint() error {
 	if l.seq == 0 || l.seq <= l.checkpointed {
 		return nil
 	}
-	line, err := encode(Checkpoint{V: Version, Time: l.now().UTC().Format(timeLayout), Seq: l.seq, Hash: l.prev})
+	line, err := encode(Checkpoint{V: Version, Time: FormatTime(l.now()), Seq: l.seq, Hash: l.prev})
 	if err == nil {
 		err = l.opts.Checkpoints.Write(line, true)
 	}

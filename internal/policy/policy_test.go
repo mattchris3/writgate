@@ -75,33 +75,40 @@ func TestDecide(t *testing.T) {
 		want   Decision
 	}{
 		// Default policy: only readonly.
-		{"default allows readonly", Default(), listCharges, Decision{true, "allow readonly"}},
-		{"default denies writes", Default(), createRefund, Decision{false, "default deny"}},
-		{"default denies a non-destructive write", Default(), tagCharge, Decision{false, "default deny"}},
+		{"default allows readonly", Default(), listCharges, Decision{Allowed: true, Rule: "allow readonly"}},
+		{"default denies writes", Default(), createRefund, Decision{Allowed: false, Rule: "default deny"}},
+		{"default denies a non-destructive write", Default(), tagCharge, Decision{Allowed: false, Rule: "default deny"}},
 
 		// The demo policy.
-		{"demo: readonly", demo(), getCharge, Decision{true, "allow readonly"}},
-		{"demo: named tool", demo(), createRefund, Decision{true, "allow create_refund"}},
-		{"demo: other writes denied", demo(), createCharge, Decision{false, "default deny"}},
-		{"demo: cancel denied", demo(), cancelRefund, Decision{false, "default deny"}},
+		{"demo: readonly", demo(), getCharge, Decision{Allowed: true, Rule: "allow readonly"}},
+		{"demo: named tool", demo(), createRefund, Decision{Allowed: true, Rule: "allow create_refund"}},
+		{"demo: other writes denied", demo(), createCharge, Decision{Allowed: false, Rule: "default deny"}},
+		{"demo: cancel denied", demo(), cancelRefund, Decision{Allowed: false, Rule: "default deny"}},
 
 		// Deny wins, whatever the order.
-		{"deny beats allow", &Policy{Allow: []string{"create_refund"}, Deny: []string{"create_refund"}}, createRefund, Decision{false, "deny create_refund"}},
-		{"deny group beats named allow", &Policy{Allow: []string{"create_refund"}, Deny: []string{"destructive"}}, createRefund, Decision{false, "deny destructive"}},
-		{"deny wildcard beats allow *", &Policy{Allow: []string{"*"}, Deny: []string{"cancel_*"}}, cancelRefund, Decision{false, "deny cancel_*"}},
-		{"allow * still allows the rest", &Policy{Allow: []string{"*"}, Deny: []string{"cancel_*"}}, createCharge, Decision{true, "allow *"}},
+		{"deny beats allow", &Policy{Allow: []string{"create_refund"}, Deny: []string{"create_refund"}}, createRefund, Decision{Allowed: false, Rule: "deny create_refund"}},
+		{"deny group beats named allow", &Policy{Allow: []string{"create_refund"}, Deny: []string{"destructive"}}, createRefund, Decision{Allowed: false, Rule: "deny destructive"}},
+		{"deny wildcard beats allow *", &Policy{Allow: []string{"*"}, Deny: []string{"cancel_*"}}, cancelRefund, Decision{Allowed: false, Rule: "deny cancel_*"}},
+		{"allow * still allows the rest", &Policy{Allow: []string{"*"}, Deny: []string{"cancel_*"}}, createCharge, Decision{Allowed: true, Rule: "allow *"}},
+
+		// Ask sits between them.
+		{"ask", &Policy{Allow: []string{"readonly"}, Ask: []string{"create_refund"}}, createRefund, Decision{Ask: true, Rule: "ask create_refund"}},
+		{"ask beats allow", &Policy{Allow: []string{"*"}, Ask: []string{"create_*"}}, createRefund, Decision{Ask: true, Rule: "ask create_*"}},
+		{"deny beats ask", &Policy{Ask: []string{"create_refund"}, Deny: []string{"destructive"}}, createRefund, Decision{Rule: "deny destructive"}},
+		{"ask leaves the rest denied", &Policy{Ask: []string{"create_refund"}}, cancelRefund, Decision{Rule: "default deny"}},
+		{"ask about reads", &Policy{Allow: []string{"*"}, Ask: []string{"readonly"}}, getCharge, Decision{Ask: true, Rule: "ask readonly"}},
 
 		// Groups.
-		{"allow destructive group", &Policy{Allow: []string{"destructive"}}, createCharge, Decision{true, "allow destructive"}},
-		{"destructive group skips non-destructive writes", &Policy{Allow: []string{"destructive"}}, tagCharge, Decision{false, "default deny"}},
-		{"deny readonly group", &Policy{Allow: []string{"*"}, Deny: []string{"readonly"}}, listRefunds, Decision{false, "deny readonly"}},
+		{"allow destructive group", &Policy{Allow: []string{"destructive"}}, createCharge, Decision{Allowed: true, Rule: "allow destructive"}},
+		{"destructive group skips non-destructive writes", &Policy{Allow: []string{"destructive"}}, tagCharge, Decision{Allowed: false, Rule: "default deny"}},
+		{"deny readonly group", &Policy{Allow: []string{"*"}, Deny: []string{"readonly"}}, listRefunds, Decision{Allowed: false, Rule: "deny readonly"}},
 
 		// The first matching rule in list order is reported.
-		{"first allow reported", &Policy{Allow: []string{"list_*", "readonly"}}, listCharges, Decision{true, "allow list_*"}},
-		{"first deny reported", &Policy{Allow: []string{"*"}, Deny: []string{"*_refund", "destructive"}}, cancelRefund, Decision{false, "deny *_refund"}},
+		{"first allow reported", &Policy{Allow: []string{"list_*", "readonly"}}, listCharges, Decision{Allowed: true, Rule: "allow list_*"}},
+		{"first deny reported", &Policy{Allow: []string{"*"}, Deny: []string{"*_refund", "destructive"}}, cancelRefund, Decision{Allowed: false, Rule: "deny *_refund"}},
 
 		// Empty lists.
-		{"empty policy denies everything", &Policy{}, listCharges, Decision{false, "default deny"}},
+		{"empty policy denies everything", &Policy{}, listCharges, Decision{Allowed: false, Rule: "default deny"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -242,6 +249,21 @@ func TestCheckFindsRulesThatMatchNothing(t *testing.T) {
 		err := Check(&Policy{Allow: []string{rules[0]}, Deny: []string{rules[1]}}, tools)
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Errorf("%v: %v, want %q", rules, err, want)
+		}
+	}
+}
+
+func TestParseAsk(t *testing.T) {
+	p, err := Parse([]byte("allow: [readonly]\nask: [create_refund]\n"))
+	if err != nil || len(p.Ask) != 1 || p.Ask[0] != "create_refund" {
+		t.Fatalf("got %+v, %v", p, err)
+	}
+	if err := Check(p, []fakeTool{listCharges}); err == nil || !strings.Contains(err.Error(), `ask rule "create_refund"`) {
+		t.Errorf("a rule that matches no tool: %v", err)
+	}
+	for _, bad := range []string{"allow: []\nask: [\"\"]", "allow: []\nask: [a.b]", "ask: [create_refund]", "allow: []\nasks: [create_refund]"} {
+		if _, err := Parse([]byte(bad)); err == nil {
+			t.Errorf("%q was accepted", bad)
 		}
 	}
 }

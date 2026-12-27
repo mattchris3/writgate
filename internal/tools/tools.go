@@ -44,6 +44,8 @@ type Tool struct {
 	Method string // upper case, e.g. "POST"
 	Path   string // the path template, e.g. "/charges/{charge_id}"
 	Args   map[string]Arg
+	// BodyRequired says the API wants a body, also when no field is given.
+	BodyRequired bool
 	// Input is the resolved input schema, used to validate arguments before
 	// any request is sent.
 	Input *jsonschema.Resolved
@@ -66,6 +68,26 @@ type Tool struct {
 	// called with the arguments the two tools share plus LookupKeyArg.
 	// Empty when the operation names none.
 	Lookup string
+}
+
+// NotGiven returns the arguments a call leaves out, or gives as null, with
+// what the API says about each. A field of a body argument is "body.amount".
+func (t *Tool) NotGiven(args map[string]any) map[string]string {
+	out := map[string]string{}
+	add := func(schema, args map[string]any, prefix string) {
+		for name := range fieldNames(schema) {
+			if args[name] == nil {
+				about, _ := property(schema, name)["description"].(string)
+				out[prefix+name] = about
+			}
+		}
+	}
+	input, _ := t.Def.InputSchema.(map[string]any)
+	add(input, args, "")
+	if body, ok := args["body"].(map[string]any); ok && t.Args["body"].In == InBody {
+		add(property(input, "body"), body, "body.")
+	}
+	return out
 }
 
 // LookupKeyArg is the argument of a lookup tool that takes the
@@ -247,6 +269,7 @@ func build(doc *v3.Document, method, path string, item *v3.PathItem, op *v3.Oper
 		}
 		bodySchema = body
 		bodyRequired := rb.Required != nil && *rb.Required
+		t.BodyRequired = bodyRequired
 		fields, isObject := body["properties"].(map[string]any)
 		clash := false
 		for k := range fields {

@@ -49,6 +49,16 @@ func History(path string) (found []audit.Found, spent []audit.Record, err error)
 	return rep.Found, rep.Spent, nil
 }
 
+// Approvals reads an audit log and returns the calls that were held for a
+// person.
+func Approvals(path string) ([]audit.Approval, error) {
+	rep, err := read(path)
+	if err != nil {
+		return nil, err
+	}
+	return rep.Approvals, nil
+}
+
 func read(path string) (*audit.Report, error) {
 	f, err := os.Open(path)
 	if err != nil {

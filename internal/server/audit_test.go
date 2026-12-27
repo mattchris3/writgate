@@ -38,6 +38,8 @@ type audited struct {
 	srv     *mcp.Server
 	server  *httptest.Server // the fake API
 	path    string           // the audit log file
+	tools   []*tools.Tool
+	client  *upstream.Client
 	api     func(w http.ResponseWriter, r *http.Request)
 	mu      sync.Mutex
 	seen    []string // "METHOD url body" of each request the API received
@@ -54,6 +56,8 @@ type auditOpts struct {
 	perMinute  int
 	notice     time.Duration
 	stop       context.Context
+	approvals  *Approvals
+	past       []audit.Approval
 	logs       io.Writer // what writgate says about itself
 }
 
@@ -109,11 +113,11 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.log = log
+	a.log, a.tools, a.client = log, ts, client
 	t.Cleanup(func() { _ = log.Close() })
 
 	srv, err := New(Config{Name: "writgate", Version: "test", Tools: ts, Client: client, Policy: p, Audit: log, Secrets: []string{apiKey}, Unresolved: o.unresolved, Found: o.found, Spent: o.spent, SettleAfter: o.settle, CallsPerMinute: o.perMinute,
-		NoticeFor: o.notice, Stop: o.stop, Logger: slog.New(slog.NewTextHandler(o.logs, nil))})
+		NoticeFor: o.notice, Stop: o.stop, Approvals: o.approvals, PastApprovals: o.past, Logger: slog.New(slog.NewTextHandler(o.logs, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}

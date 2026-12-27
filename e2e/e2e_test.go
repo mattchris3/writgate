@@ -35,9 +35,10 @@ import (
 )
 
 const (
-	spec    = "../examples/payments-api/openapi.json"
-	policy  = "../examples/payments-api/writgate.yaml" // allow: [readonly, create_refund]
-	httpKey = "e2e-http-key-0123456789"
+	spec      = "../examples/payments-api/openapi.json"
+	policy    = "../examples/payments-api/writgate.yaml" // allow: [readonly, create_refund]
+	httpKey   = "e2e-http-key-0123456789"
+	personKey = "e2e-person-key-0123456789"
 )
 
 var (
@@ -136,7 +137,7 @@ type agent struct {
 func serve(upstream, log string, more ...string) *exec.Cmd {
 	args := append([]string{"serve", "--spec", spec, "--upstream", upstream, "--policy", policy, "--audit-log", log}, more...)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = append(os.Environ(), "WRITGATE_UPSTREAM_API_KEY="+apiKey, "WRITGATE_HTTP_KEY="+httpKey)
+	cmd.Env = append(os.Environ(), "WRITGATE_UPSTREAM_API_KEY="+apiKey, "WRITGATE_HTTP_KEY="+httpKey, "WRITGATE_APPROVER_KEYS=matthew="+personKey)
 	return cmd
 }
 
@@ -434,6 +435,119 @@ func TestOverHTTP(t *testing.T) {
 	if out, code := writgate(t, "audit", "verify", log); code != 0 {
 		t.Errorf("audit verify = exit %d:\n%s", code, out)
 	}
+}
+
+// With an ask list a refund waits for a person: nothing moves before the
+// approval, once after it, and what still waits is cancelled when writgate
+// stops.
+func TestARefundWaitsForAPerson(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "audit.jsonl")
+	id := charge(t, "cus_e2e_ask_"+run, 900, "e2e-ask-charge-"+run)
+	addrs := []string{freeAddr(t), freeAddr(t)}
+	agentURL, peopleURL := "http://"+addrs[0]+"/mcp", "http://"+addrs[1]+"/approvals"
+	cmd := serve(apiURL, log, "--policy", "ask.yaml", "--transport", "http", "--listen", addrs[0], "--approvals-listen", addrs[1])
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		if t.Failed() {
+			t.Logf("writgate stderr:\n%s", stderr.String())
+		}
+	}()
+	waitFor(t, "http://"+addrs[0]+"/healthz")
+	waitFor(t, "http://"+addrs[1]+"/healthz")
+
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "e2e-agent", Version: "1.0"}, nil).Connect(context.Background(),
+		&mcp.StreamableClientTransport{Endpoint: agentURL, HTTPClient: &http.Client{Transport: bearer(httpKey)}, DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(amount int, key string) string {
+		t.Helper()
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "create_refund", Arguments: map[string]any{"charge_id": id, "amount": amount, "Idempotency-Key": key}})
+		if err != nil || res.IsError {
+			t.Fatalf("create_refund: %v %+v", err, res)
+		}
+		number, _ := res.StructuredContent.(map[string]any)["approval_id"].(string)
+		return number
+	}
+	approve := func(key, number string) int {
+		t.Helper()
+		resp, err := (&http.Client{Transport: bearer(key)}).Post(peopleURL+"/"+number+"/approve", "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	number := ask(400, "e2e-ask-refund-"+run)
+	if code := approve(httpKey, number); code != http.StatusUnauthorized {
+		t.Errorf("the agent's key approving = %d, want 401", code)
+	}
+	if got := refunded(t, id); got != 0 {
+		t.Fatalf("refunded %v before the approval", got)
+	}
+	if code := approve(personKey, number); code != http.StatusOK {
+		t.Fatalf("approve = %d", code)
+	}
+	if code := approve(personKey, number); code != http.StatusConflict {
+		t.Errorf("approve again = %d, want 409", code)
+	}
+	if got := ok(t, cs, "get_approval", map[string]any{"approval_id": number})["amount"].(float64); got != 400 {
+		t.Errorf("the agent is told %v, want the refund of 400", got)
+	}
+	ask(100, "e2e-ask-later-"+run)
+	_ = cs.Close()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Errorf("writgate after SIGTERM: %v", err)
+	}
+	if got := refunded(t, id); got != 400 {
+		t.Errorf("refunded %v in all, want 400", got)
+	}
+	if got := strings.Join(types(t, log), " "); got != "held decided:approved intent outcome:completed held decided:cancelled" {
+		t.Errorf("audit log = %s", got)
+	}
+	out, code := writgate(t, "audit", "verify", log)
+	if code != 0 || !strings.Contains(out, "2 calls were held for a person, 1 approved and sent") {
+		t.Errorf("audit verify = exit %d:\n%s", code, out)
+	}
+	for _, secret := range []string{apiKey, httpKey, personKey} {
+		if data, _ := os.ReadFile(log); bytes.Contains(data, []byte(secret)) {
+			t.Error("a key is in the audit log")
+		}
+	}
+}
+
+// freeAddr returns an address nothing listens on.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().String()
+}
+
+func waitFor(t *testing.T, url string) {
+	t.Helper()
+	for range 100 {
+		if resp, err := http.Get(url); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("%s did not come up", url)
 }
 
 // bearer adds the HTTP key to every request.
