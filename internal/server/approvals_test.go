@@ -39,7 +39,7 @@ func startOffice(t *testing.T, o auditOpts, expiry time.Duration) *office {
 	t.Helper()
 	o.approvals = NewApprovals(expiry)
 	a := startAudited(t, asking, o)
-	h, err := o.approvals.Handler([]Approver{{"matthew", matthewKey}, {"anna", annaKey}}, nil)
+	h, err := o.approvals.Handler([]NamedKey{{"matthew", matthewKey}, {"anna", annaKey}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestOnlyAnApproversKeyDecides(t *testing.T) {
 		}
 	}
 	// The agent's address doesn't have the approvals, whatever the key.
-	h, err := HTTPHandler(o.srv, httpKey, nil)
+	h, err := HTTPHandler(o.srv, []NamedKey{{Key: httpKey}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -522,9 +522,9 @@ func TestAnAskListNeedsApprovals(t *testing.T) {
 	}
 }
 
-func TestParseApprovers(t *testing.T) {
-	good, err := ParseApprovers("matthew="+matthewKey+", anna="+annaKey, httpKey, "")
-	if err != nil || len(good) != 2 || good[1] != (Approver{"anna", annaKey}) {
+func TestParseKeys(t *testing.T) {
+	good, err := ParseKeys("matthew="+matthewKey+", anna="+annaKey, httpKey, "")
+	if err != nil || len(good) != 2 || good[1] != (NamedKey{"anna", annaKey}) {
 		t.Errorf("got %v %v", good, err)
 	}
 	for name, s := range map[string]string{
@@ -537,7 +537,7 @@ func TestParseApprovers(t *testing.T) {
 		"trailing comma":  "matthew=" + matthewKey + ",",
 		"space in a key":  "matthew=matthew key 0123456789",
 	} {
-		if got, err := ParseApprovers(s, httpKey, ""); err == nil {
+		if got, err := ParseKeys(s, httpKey, ""); err == nil {
 			t.Errorf("%s: got %v", name, got)
 		} else if strings.Contains(err.Error(), "0123456789") {
 			t.Errorf("%s: the error shows a key: %v", name, err)
@@ -575,6 +575,7 @@ func TestVerifyTiesEachRequestToItsApproval(t *testing.T) {
 		"link removed":         {func(r []audit.Record) []audit.Record { r[2].HeldSeq = 0; return r }, "without the approval"},
 		"other amount":         {func(r []audit.Record) []audit.Record { r[2].Arguments = json.RawMessage(`{"amount":9}`); return r }, "is not the request that was approved"},
 		"other target":         {func(r []audit.Record) []audit.Record { q := *r[2].Request; q.URL += "x"; r[2].Request = &q; return r }, "is not the request that was approved"},
+		"another program":      {func(r []audit.Record) []audit.Record { r[2].Program = "x"; return r }, "is not the request that was approved"},
 		"sent twice":           {func(r []audit.Record) []audit.Record { return append(r, r[2], r[3]) }, "was sent again"},
 		"approved twice":       {func(r []audit.Record) []audit.Record { return append(r[:2:2], r[1:]...) }, "already decided"},
 		"cancelled after sent": {func(r []audit.Record) []audit.Record { d := r[1]; d.Result = "cancelled"; return append(r, d) }, "already decided"},

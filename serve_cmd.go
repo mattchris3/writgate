@@ -34,6 +34,10 @@ const apiKeyEnv = "WRITGATE_UPSTREAM_API_KEY"
 // the upstream key, it is only ever read from the environment.
 const httpKeyEnv = "WRITGATE_HTTP_KEY"
 
+// programKeysEnv is used instead of httpKeyEnv when several programs call,
+// as "name=key,name=key". The audit log then says which one made a call.
+const programKeysEnv = "WRITGATE_PROGRAM_KEYS"
+
 // approverKeysEnv holds the keys of the people who approve calls, as
 // "name=key,name=key".
 const approverKeysEnv = "WRITGATE_APPROVER_KEYS"
@@ -66,7 +70,7 @@ func runServe(args []string, stderr io.Writer) int {
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: %s=... writgate serve --spec FILE --upstream URL [flags]\n\n", apiKeyEnv)
 		fs.PrintDefaults()
-		fmt.Fprintf(stderr, "\nWith --transport http, clients must send the key in %s as a bearer token.\n", httpKeyEnv)
+		fmt.Fprintf(stderr, "\nWith --transport http, clients must send the key in %s as a bearer token.\nTo give each program its own, set %s to name=key,name=key instead.\n", httpKeyEnv, programKeysEnv)
 		fmt.Fprintf(stderr, "A policy with an ask list needs the keys of the people who approve in %s, as name=key,name=key.\n", approverKeysEnv)
 	}
 	if err := fs.Parse(args); err != nil {
@@ -76,12 +80,13 @@ func runServe(args []string, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	httpKey := os.Getenv(httpKeyEnv)
+	var programs []server.NamedKey
 	switch *transport {
 	case "stdio":
 	case "http":
-		if len(httpKey) < server.MinHTTPKey {
-			fmt.Fprintf(stderr, "writgate: --transport http needs a key of at least %d characters in %s\n", server.MinHTTPKey, httpKeyEnv)
+		var err error
+		if programs, err = programKeys(); err != nil {
+			fmt.Fprintf(stderr, "writgate: %v\n", err)
 			return 2
 		}
 	default:
@@ -128,8 +133,10 @@ func runServe(args []string, stderr io.Writer) int {
 		OnCheckpoint: func(line []byte) { fmt.Fprintf(stderr, "writgate: checkpoint %s\n", line) },
 	}
 	var secrets []string
-	if *transport == "http" {
-		secrets = append(secrets, httpKey)
+	inUse := []string{os.Getenv(apiKeyEnv)}
+	for _, p := range programs {
+		secrets = append(secrets, p.Key)
+		inUse = append(inUse, p.Key)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -152,7 +159,7 @@ func runServe(args []string, stderr io.Writer) int {
 	var people http.Handler
 	var approvals *server.Approvals
 	if len(pol.Ask) > 0 {
-		approvers, err := server.ParseApprovers(os.Getenv(approverKeysEnv), httpKey, os.Getenv(apiKeyEnv))
+		approvers, err := server.ParseKeys(os.Getenv(approverKeysEnv), inUse...)
 		if err != nil {
 			fmt.Fprintf(stderr, "writgate: the policy asks a person, so %s must hold the approvers' keys as name=key,name=key: %v\n", approverKeysEnv, err)
 			return 2
@@ -206,7 +213,7 @@ func runServe(args []string, stderr io.Writer) int {
 	}
 
 	if *transport == "http" {
-		err = serveHTTP(ctx, srv, *listenOn, httpKey, logger, stderr)
+		err = serveHTTP(ctx, srv, *listenOn, programs, logger, stderr)
 	} else {
 		err = srv.Run(ctx, &mcp.StdioTransport{})
 	}
@@ -217,14 +224,34 @@ func runServe(args []string, stderr io.Writer) int {
 	return 0
 }
 
+// programKeys reads the keys programs may call with over HTTP: either one
+// without a name or a list with names. Setting both is refused, so an old
+// shared key can't stay valid unnoticed.
+func programKeys() ([]server.NamedKey, error) {
+	one, named := os.Getenv(httpKeyEnv), os.Getenv(programKeysEnv)
+	switch {
+	case one != "" && named != "":
+		return nil, fmt.Errorf("set %s or %s, not both", httpKeyEnv, programKeysEnv)
+	case named != "":
+		keys, err := server.ParseKeys(named, os.Getenv(apiKeyEnv))
+		if err != nil {
+			return nil, fmt.Errorf("%s must hold name=key,name=key: %w", programKeysEnv, err)
+		}
+		return keys, nil
+	case len(one) < server.MinHTTPKey:
+		return nil, fmt.Errorf("--transport http needs a key of at least %d characters in %s, or named keys in %s", server.MinHTTPKey, httpKeyEnv, programKeysEnv)
+	}
+	return []server.NamedKey{{Key: one}}, nil
+}
+
 // shutdownGrace is how long calls in flight get to finish after a signal,
 // so their outcome records are written.
 const shutdownGrace = 30 * time.Second
 
 // serveHTTP serves srv on addr until ctx is done, then lets calls in
 // flight finish.
-func serveHTTP(ctx context.Context, srv *mcp.Server, addr, key string, logger *slog.Logger, stderr io.Writer) error {
-	h, err := server.HTTPHandler(srv, key, logger)
+func serveHTTP(ctx context.Context, srv *mcp.Server, addr string, keys []server.NamedKey, logger *slog.Logger, stderr io.Writer) error {
+	h, err := server.HTTPHandler(srv, keys, logger)
 	if err != nil {
 		return err
 	}

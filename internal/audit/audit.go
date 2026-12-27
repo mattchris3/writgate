@@ -81,6 +81,7 @@ type Record struct {
 	CallID    string          `json:"call_id"`              // shared by all records of a call; the approval number
 	IntentSeq uint64          `json:"intent_seq,omitempty"` // outcome, recovered: the seq of the intent; denied: of the earlier call in the way
 	HeldSeq   uint64          `json:"held_seq,omitempty"`   // decided, and the intent or denied after it: the seq of the held record
+	Program   string          `json:"program,omitempty"`    // whose key the call came with, when it has a name
 	Client    string          `json:"client,omitempty"`     // the MCP client, as "name/version"
 	Tool      string          `json:"tool"`                 //
 	Arguments json.RawMessage `json:"arguments,omitempty"`  // as the agent sent them, redacted

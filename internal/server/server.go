@@ -353,6 +353,7 @@ func (g *gate) handler(t *tools.Tool, d policy.Decision) mcp.ToolHandler {
 		intent := &audit.Record{
 			Type:      audit.TypeIntent,
 			CallID:    audit.NewCallID(),
+			Program:   programName(req),
 			Client:    g.clientName(req),
 			Tool:      t.Name(),
 			Arguments: audit.LimitArguments(args),
@@ -750,7 +751,7 @@ func (g *gate) denyHidden(known map[string]*tools.Tool, denied map[string]policy
 			if over, first := g.overLimit(); over {
 				if first && g.audit != nil {
 					g.logger.Warn("calls refused: over the limit", "tool", logged, "per_minute", g.perMin)
-					rec := &audit.Record{Type: audit.TypeDenied, CallID: audit.NewCallID(), Client: g.clientName(call), Tool: logged,
+					rec := &audit.Record{Type: audit.TypeDenied, CallID: audit.NewCallID(), Program: programName(call), Client: g.clientName(call), Tool: logged,
 						Rule: fmt.Sprintf("over the limit of %d calls a minute", g.perMin), Policy: g.policy.Digest}
 					if _, err := g.audit.Append(rec, true); err != nil {
 						g.logger.Error("audit log failed; refusing calls", "tool", logged, "err", err)
@@ -766,7 +767,7 @@ func (g *gate) denyHidden(known map[string]*tools.Tool, denied map[string]policy
 			if exists && !isDenied {
 				return next(ctx, method, req)
 			}
-			rec := &audit.Record{Type: audit.TypeDenied, CallID: audit.NewCallID(), Client: g.clientName(call), Tool: logged, Policy: g.policy.Digest}
+			rec := &audit.Record{Type: audit.TypeDenied, CallID: audit.NewCallID(), Program: programName(call), Client: g.clientName(call), Tool: logged, Policy: g.policy.Digest}
 			if exists {
 				red := audit.NewRedactor(t.Sensitive, g.secrets...)
 				_, invalid := g.client.Prepare(t, call.Params.Arguments)
@@ -845,6 +846,16 @@ func hideAlike(c *upstream.Client, p *upstream.Prepared, t *tools.Tool, raw, log
 	if safe, _ := c.Prepare(&like, raw); safe != nil {
 		p.SafeURL, p.SafeKey = safe.SafeURL, safe.SafeKey
 	}
+}
+
+// programName is whose key a call came with, or "" when the key has no name
+// or there is none, as over stdio. Unlike clientName, the caller can't
+// choose it.
+func programName(req *mcp.CallToolRequest) string {
+	if req.Extra == nil || req.Extra.TokenInfo == nil {
+		return ""
+	}
+	return req.Extra.TokenInfo.UserID
 }
 
 // clientName is the MCP client as it introduced itself, e.g.

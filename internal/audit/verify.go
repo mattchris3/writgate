@@ -269,7 +269,7 @@ func mismatch(a *Approval, intent Record) string {
 		return fmt.Sprintf("was sent, but record %d has no approval", intent.HeldSeq)
 	}
 	h := a.Held
-	if h.Tool != intent.Tool || h.Action != intent.Action || !bytes.Equal(h.Arguments, intent.Arguments) ||
+	if h.Program != intent.Program || h.Tool != intent.Tool || h.Action != intent.Action || !bytes.Equal(h.Arguments, intent.Arguments) ||
 		h.Request == nil || intent.Request == nil || *h.Request != *intent.Request {
 		return fmt.Sprintf("is not the request that was approved in record %d", intent.HeldSeq)
 	}

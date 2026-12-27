@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/mattchris3/writgate/internal/audit"
 	"github.com/mattchris3/writgate/internal/recovery"
+	"github.com/mattchris3/writgate/internal/server"
 	"github.com/mattchris3/writgate/internal/version"
 )
 
@@ -89,6 +91,53 @@ func TestRun(t *testing.T) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.wantStderr)
 			}
 		})
+	}
+}
+
+// Programs share one key or each have a named one. Anything unclear stops
+// writgate, and the message never repeats a key.
+func TestProgramKeys(t *testing.T) {
+	const one, two = "one-key-0123456789", "two-key-0123456789"
+	for _, tt := range []struct {
+		name, shared, named, wantErr string
+		want                         []server.NamedKey
+	}{
+		{name: "one shared key", shared: one, want: []server.NamedKey{{Key: one}}},
+		{name: "a shared key with = in it", shared: "c2hhcmVkLWtleQ==", want: []server.NamedKey{{Key: "c2hhcmVkLWtleQ=="}}},
+		{name: "two programs", named: "daily-check=" + one + ",agent=" + two, want: []server.NamedKey{{Name: "daily-check", Key: one}, {Name: "agent", Key: two}}},
+		{name: "none", wantErr: "at least 16 characters in WRITGATE_HTTP_KEY, or named keys in WRITGATE_PROGRAM_KEYS"},
+		{name: "both", shared: one, named: "agent=" + two, wantErr: "not both"},
+		{name: "a key without a name", named: one, wantErr: "entry 1 is not name=key"},
+		{name: "one key for two programs", named: "a=" + one + ",b=" + one, wantErr: "same key"},
+		{name: "one name twice", named: "a=" + one + ",A=" + two, wantErr: "listed twice"},
+		{name: "the API key", named: "agent=api-key-0123456789", wantErr: "needs its own"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(apiKeyEnv, "api-key-0123456789")
+			t.Setenv(httpKeyEnv, tt.shared)
+			t.Setenv(programKeysEnv, tt.named)
+			got, err := programKeys()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || strings.Contains(err.Error(), "0123456789") {
+					t.Errorf("err = %v, want %q and no key", err, tt.wantErr)
+				}
+			} else if err != nil || !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, %v", got, err)
+			}
+		})
+	}
+}
+
+// A program that could approve its own calls would make the ask list
+// worthless.
+func TestAProgramsKeyCannotApprove(t *testing.T) {
+	t.Setenv(httpKeyEnv, "")
+	t.Setenv(programKeysEnv, "daily-check=one-key-0123456789,agent=two-key-0123456789")
+	t.Setenv(approverKeysEnv, "matthew=two-key-0123456789")
+	var out bytes.Buffer
+	code := run([]string{"serve", "--transport", "http", "--spec", "nope.json", "--upstream", "http://localhost:1", "--policy", "internal/policy/testdata/ask.yaml"}, &out, &out)
+	if code != 2 || !strings.Contains(out.String(), "the key of matthew is also used") {
+		t.Errorf("exit %d: %s", code, out.String())
 	}
 }
 
@@ -285,7 +334,7 @@ func TestServeHTTPStopsCleanly(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		srv := mcp.NewServer(&mcp.Implementation{Name: "writgate", Version: "test"}, nil)
-		done <- serveHTTP(ctx, srv, "127.0.0.1:0", "http-key-0123456789", slog.New(slog.DiscardHandler), &stderr)
+		done <- serveHTTP(ctx, srv, "127.0.0.1:0", []server.NamedKey{{Key: "http-key-0123456789"}}, slog.New(slog.DiscardHandler), &stderr)
 	}()
 
 	addr := regexp.MustCompile(`http://[0-9.:]+`)

@@ -27,7 +27,7 @@ func (h withHeaders) RoundTrip(r *http.Request) (*http.Response, error) {
 func startHTTP(t *testing.T) (*audited, string) {
 	t.Helper()
 	a := startAudited(t, demo, auditOpts{})
-	h, err := HTTPHandler(a.srv, httpKey, nil)
+	h, err := HTTPHandler(a.srv, []NamedKey{{Key: httpKey}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestHTTPRefusals(t *testing.T) {
 }
 
 func TestHTTPKeyMustBeLong(t *testing.T) {
-	if _, err := HTTPHandler(mcp.NewServer(&mcp.Implementation{Name: "t"}, nil), "short", nil); err == nil {
+	if _, err := HTTPHandler(mcp.NewServer(&mcp.Implementation{Name: "t"}, nil), []NamedKey{{Key: "short"}}, nil); err == nil {
 		t.Error("a 5-character key was accepted")
 	}
 }
