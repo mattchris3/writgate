@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"os"
 	"regexp"
 	"slices"
 	"strconv"
@@ -30,8 +29,8 @@ import (
 
 // Pending reads an audit log and returns the intent records of the calls
 // whose result is unknown, oldest first.
-func Pending(path string) ([]audit.Record, error) {
-	rep, err := read(path)
+func Pending(log audit.Source) ([]audit.Record, error) {
+	rep, err := read(log)
 	if err != nil {
 		return nil, err
 	}
@@ -41,8 +40,8 @@ func Pending(path string) ([]audit.Record, error) {
 // History reads an audit log and returns the calls that recovery found
 // applied after an agent was told "unknown", or nothing at all, and the
 // calls that used up an Idempotency-Key.
-func History(path string) (found []audit.Found, spent []audit.Record, err error) {
-	rep, err := read(path)
+func History(log audit.Source) (found []audit.Found, spent []audit.Record, err error) {
+	rep, err := read(log)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -51,16 +50,16 @@ func History(path string) (found []audit.Found, spent []audit.Record, err error)
 
 // Approvals reads an audit log and returns the calls that were held for a
 // person.
-func Approvals(path string) ([]audit.Approval, error) {
-	rep, err := read(path)
+func Approvals(log audit.Source) ([]audit.Approval, error) {
+	rep, err := read(log)
 	if err != nil {
 		return nil, err
 	}
 	return rep.Approvals, nil
 }
 
-func read(path string) (*audit.Report, error) {
-	f, err := os.Open(path)
+func read(log audit.Source) (*audit.Report, error) {
+	f, err := log.Open()
 	if err != nil {
 		return nil, fmt.Errorf("open audit log: %w", err)
 	}

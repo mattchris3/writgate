@@ -51,7 +51,7 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
 
 ## 6. Audit log (06)
 
-- **Format and destination:** JSON Lines through a **sink interface**. v0.1 ships a file sink (`--audit-log path`) and a sink for any writer. `serve` takes only a file: recovery has to read the log back. A Postgres sink (`--audit-postgres`) comes in week 3.
+- **Format and destination:** JSON Lines through a **sink interface**. v0.1 ships a file sink (`--audit-log path`) and a sink for any writer. `serve` takes only a file or a database: recovery has to read the log back. With `--audit-postgres` both the log and its checkpoints are in Postgres, below, and no file is written.
 - **Record fields:** every record has `v` (format version, 1), `seq`, `time` (UTC, milliseconds), `type` (`intent` / `outcome` / `denied` / `recovered` / `held` / `decided`), `call_id` (UUIDv7), `tool`, and last `prev`, the SHA-256 of the previous line's exact bytes.
   - `intent` and `denied` add `program` (whose key the call came with, from `WRITGATE_PROGRAM_KEYS`; left out for a shared key and over stdio), `client` (the MCP client's name and version, or over HTTP its User-Agent when it sent neither; a label, not a verified identity), `arguments`, `rule` (the policy rule that decided) and `policy` (digest of the policy file).
   - `intent` adds `request`: `method`, `url`, `idempotency_key`; and for a write `action`, a hash that is the same for every wording of the same action. It is keyed with the API key and the tool's input schema, so it can't be used to guess a sensitive value, and left out when there is no API key.
@@ -67,8 +67,14 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
   - There is no way to serve without an audit log. The default file is `writgate.audit.jsonl`.
   - The intent is flushed to disk before the request is sent. If it can't be written, the call is refused.
   - If the outcome can't be written, the agent still gets the real result (an error would invite a retry of a call that already happened), an operator-visible error is raised, and the orphaned intent means "result unknown".
-  - After any failed write the log is stopped and every later call is refused until writgate is restarted.
+  - After any failed write the log is stopped and every later call is refused until writgate is restarted. A database that can't be reached is the exception: see Postgres.
   - On startup a final line cut off by a crash is removed.
+- **Postgres** (`--audit-postgres`, with the URL in `WRITGATE_AUDIT_POSTGRES_URL` because it holds a password):
+  - Two tables, `writgate_log` and `writgate_checkpoints`, each with `seq` (primary key) and `line`, the exact text that was hashed. The chain is the same as in a file. `writgate audit schema` prints the SQL. writgate never creates them, so its login needs only SELECT and INSERT; at startup it warns if the login can do more, or if the connection to another machine isn't encrypted. Triggers refuse UPDATE, DELETE and TRUNCATE for the owner too.
+  - **One writer:** a session advisory lock on the log. At startup writgate waits up to 30 seconds for the lock or for a database that is starting.
+  - **Out of reach:** a record that must be stored first is tried for 10 seconds, over a new connection if needed. If that fails the call is refused, and nothing is sent. Later calls try again, so no restart is needed. A record that doesn't have to be stored first, such as an outcome, is tried for 3 seconds and then kept in memory, and written in its place in the chain before anything else.
+  - **No answer to a write:** the record may or may not have been stored. After reconnecting, writgate compares the newest line with the one it sent. If the record is there it isn't written again; if the newest line is the one before, it is. Any other line means that something else wrote to the log, and stops writgate for good. A refused call whose intent may have been stored gets a `not_sent` outcome; a held or approved one is `cancelled`.
+  - A decision to reject counts at once, also during an outage. An approval counts only once it is stored; if it can't be, the approver gets a 503 and the agent has to ask again.
 - **Recovery:**
   - A call's result is unknown when its intent has no outcome (writgate stopped in between) or its outcome is `unknown`.
   - On startup and with `writgate audit recover --spec FILE --upstream URL [LOG]`, writgate looks each one up upstream by Idempotency-Key (read-only) and writes a `recovered` record: `intent_seq`, the lookup `request` and `response`, and a `result` of `applied`, `not_applied` or `unknown`, with the reason in `error`.
@@ -87,7 +93,7 @@ This spec was decided through a set of planning tickets (numbered below). Agreed
   - **Hash chain:** each record's `prev` is the SHA-256 of the previous line's exact bytes.
   - **Head-hash checkpoints:** `{"v", "time", "seq", "hash"}`, saying record `seq` had this hash at this time. They are appended to a separate file (`--audit-checkpoints`, by default `<log>.checkpoints.jsonl` next to the log) and printed to stderr (Cloud Logging with a retention lock; Postgres later). One is written every 100 records (`--checkpoint-every`), 60 s after a record that has none (`--checkpoint-interval`), and at shutdown. A checkpoint that can't be written stops the log.
   - The chain catches an edited, removed, added or reordered record. Checkpoints catch what it can't: a log rewritten from some point on with every hash recomputed, or cut short. Records after the newest checkpoint can still be removed from the end unnoticed, and checkpoints kept on the same disk only stop someone who can't rewrite both files; keep the stderr copy somewhere else.
-  - **One writer:** the log file is locked while writgate runs, so a second writgate on the same log refuses to start.
+  - **One writer:** the log is locked while writgate runs, so a second writgate on the same log refuses to start.
   - **Verify:** `writgate audit verify [--checkpoints FILE] [LOG]` checks the chain, every checkpoint, and that each outcome answers a real intent, and that each call that needed a person was approved, once, exactly as it was sent. It names the records affected, lists "result unknown" calls, and exits 1 if the log isn't intact. It only reads, so it can run while writgate serves.
 
 ## 7. Demo target: payments API (08)
@@ -150,7 +156,7 @@ A tool on the policy's `ask` list can be called, but each call waits until a per
 
 ## Later (not v0.1)
 
-- **Week 3:** undo / compensating actions, argument-value limits (e.g. refund caps), the Postgres audit sink, the ledger module and endpoints, the Cloud Run deploy, binaries and a Docker image.
+- **Week 3:** undo / compensating actions, argument-value limits (e.g. refund caps), the ledger module and endpoints, the Cloud Run deploy, binaries and a Docker image.
 - **Later still:**
   - The retail POS demo and a GitHub Pages docs site.
   - Extra README diagrams beyond the hero.

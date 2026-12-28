@@ -393,7 +393,7 @@ func TestThePersonSeesThatItWasApprovedBefore(t *testing.T) {
 	if err := o.log.Close(); err != nil {
 		t.Fatal(err)
 	}
-	past, err := recovery.Approvals(o.path)
+	past, err := recovery.Approvals(audit.File(o.path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +539,7 @@ func reopen(t *testing.T, before *office, p *policy.Policy) *audited {
 	if err := before.log.Close(); err != nil {
 		t.Fatal(err)
 	}
-	past, err := recovery.Approvals(before.path)
+	past, err := recovery.Approvals(audit.File(before.path))
 	if err != nil {
 		t.Fatal(err)
 	}

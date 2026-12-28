@@ -15,7 +15,10 @@ type Sink interface {
 	// or nil when the sink is empty or can't be read back.
 	Last() []byte
 	// Write appends one line. With durable set it returns only once the
-	// line would survive a crash or power loss.
+	// line would survive a crash or power loss. ErrUnavailable means that
+	// it may or may not have been appended. The Log then gives the same line
+	// again until it gets another answer, and the sink must not append it
+	// twice.
 	Write(line []byte, durable bool) error
 	Close() error
 }
@@ -116,6 +119,17 @@ func recordSeq(line []byte) (uint64, bool) {
 	}
 	return r.Seq, true
 }
+
+// A Source is a log that can be read from the start.
+type Source interface {
+	Open() (io.ReadCloser, error)
+}
+
+// File is the path of a log.
+type File string
+
+// Open implements Source.
+func (f File) Open() (io.ReadCloser, error) { return os.Open(string(f)) }
 
 // Last implements Sink.
 func (s *FileSink) Last() []byte { return s.last }

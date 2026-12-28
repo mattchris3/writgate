@@ -48,6 +48,7 @@ type audited struct {
 type auditOpts struct {
 	spec       string
 	sink       func(audit.Sink) audit.Sink // wraps the file sink, to inject failures
+	opts       audit.Options
 	unresolved []audit.Record
 	found      []audit.Found
 	spent      []audit.Record
@@ -109,7 +110,7 @@ func startAudited(t *testing.T, p *policy.Policy, o auditOpts) *audited {
 	if o.sink != nil {
 		sink = o.sink(file)
 	}
-	log, err := audit.New(sink, audit.Options{})
+	log, err := audit.New(sink, o.opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -833,11 +834,11 @@ func TestActionComparesByValue(t *testing.T) {
 // if the minute a notice lasts had passed.
 func restart(t *testing.T, a *audited) *audited {
 	t.Helper()
-	found, spent, err := recovery.History(a.path)
+	found, spent, err := recovery.History(audit.File(a.path))
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending, err := recovery.Pending(a.path)
+	pending, err := recovery.Pending(audit.File(a.path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -870,7 +871,7 @@ func TestARefundFoundAfterARestartIsReportedOnce(t *testing.T) {
 		}
 		_ = a.log.Close()
 		// The minute the notice lasts goes on after a restart...
-		found, spent, err := recovery.History(a.path)
+		found, spent, err := recovery.History(audit.File(a.path))
 		if err != nil {
 			t.Fatal(err)
 		}

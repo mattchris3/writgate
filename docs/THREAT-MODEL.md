@@ -26,7 +26,7 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 | An argument turns an allowed call into another operation | A path argument must stay one segment. One that is empty, is `.` or `..`, or holds a slash, encoded or not, is refused and nothing is sent. |
 | A typo in the policy silently allows or denies | Unknown keys, a missing `allow` list, malformed rules, rules that match no tool and a second YAML document stop writgate at startup. |
 | The agent gets hold of the API key | The key is read from an environment variable by writgate only. It is never a tool argument, never written to the log, and removed from any result that repeats it. |
-| An action happens with no record of it | The intent record is on disk (fsync) before the request is sent. If it can't be written, the call is refused. After any failed write, every later call is refused. |
+| An action happens with no record of it | The intent record is on disk (fsync), or committed to the database, before the request is sent. If it can't be written, the call is refused. After a failed write every later call is refused: until a restart with a file, until the database can be reached again with Postgres. |
 | Secrets end up in the log | Fields marked `format: password` or `x-writgate-sensitive` are masked by name, and their values and both keys are scrubbed wherever else they appear, percent-encoded, JSON-escaped or as a field name too. A call or a reply that names a sensitive field and can't be read reliably is not logged at all. The marks count in requests and in every response, errors included. |
 | Someone edits, removes, adds or reorders log records afterwards | Each record carries the hash of the one before. `writgate audit verify` names the damaged range. |
 | Someone rewrites the whole log with fresh hashes, or cuts the end off | Checkpoints (record number, hash, time) go to a second file and to stderr. A rewritten or shortened log no longer matches them. |
@@ -35,7 +35,8 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 | A flood of calls overloads the API or fills the disk with log | At most 600 calls a minute (`--max-calls`). Long arguments are cut in the log, and a run of refusals over the limit is one record. |
 | A web page makes the operator's browser call a local writgate | Cross-site browser requests get a 403. Requests arriving on localhost with a foreign Host header are refused. |
 | A stranger on the network calls the HTTP endpoint | Every request needs the bearer key, compared in constant time. |
-| Two writgates write one log and corrupt the chain | The log file is locked; the second one refuses to start (Unix). |
+| Two writgates write one log and corrupt the chain | The log is locked, in Postgres too; the second one refuses to start (files: Unix only). |
+| writgate's login to the log database is stolen | With only the rights the README gives it, it can read and add records, not change or remove them. An added record breaks the chain or takes the next number, which stops writgate. |
 
 ## What it does not do
 
@@ -44,7 +45,7 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 - **An approval is as good as the person's attention.** writgate shows the request, not whether it is right. The agent's reasons can be wrong or made up.
 - **The log shows whose key approved, not who held it.** Keep the approvers' keys where the agent can't read them. An agent on the same machine, such as one that starts writgate over stdio, may be able to read its configuration. Then run writgate elsewhere, over HTTP.
 - **An approval is not a lock.** What the person looked at, such as a balance, can change before they decide. The API has to refuse a request that no longer fits.
-- **The log is tamper-evident, not tamper-proof.** Someone who can rewrite the log and every copy of the checkpoints leaves no trace. With the checkpoints file on the same disk, that is anyone with write access to the machine. Send the stderr copy to a log collector that machine can't rewrite.
+- **The log is tamper-evident, not tamper-proof.** Someone who can rewrite the log and every copy of the checkpoints leaves no trace. With the checkpoints file on the same disk, that is anyone with write access to the machine. Send the stderr copy to a log collector that machine can't rewrite. In Postgres the same holds for whoever owns the database: compare it with the saved copy, `writgate audit verify --audit-postgres --checkpoints FILE`.
 - **Records after the newest checkpoint can be removed unnoticed.** By default that is at most 100 records or 60 seconds of them.
 - **The guard against paying twice lives in one writgate.** Two instances don't see each other's calls. It also relies on the spec: an optional argument that changes what a call acts on is not compared, and a required reason that is worded differently makes a new action, unless `x-writgate-identity` names the arguments that count. Text is compared as written, so `GBP` and `gbp` are two actions, and so are the same order lines in another order.
 - **It compares less exactly inside a schema that refers back to itself**, and in a request with more than 200 `$ref`s. There a default typed out on a retry makes a new action. Startup warns about such tools.
@@ -64,6 +65,9 @@ An AI agent is given tools that act on a real API. The agent is not trusted: it 
 - **Text that only hints at a marked field can slip through.** A value is recognised in JSON, and after the field's name and a `:`, `=` or `>`; not in a filter such as `email eq '...'`.
 - **Very large webs of schemas make startup slow.** Dozens of schemas that all refer to each other can take minutes and gigabytes.
 - **The file lock does nothing on Windows.**
+- **The lock in Postgres belongs to a connection.** Behind a pooler that shares connections, such as PgBouncer in transaction mode, two writgates can both think they have it. The database still refuses a second record with the same number, but until then each may send the same action. Connect directly.
+- **A database that is down stops every call**, including reads.
+- **What happened during an outage is in memory until the database is back.** If writgate dies before that, recovery asks the API about writes. That a person rejected a call, or what a read returned, is lost.
 - **A compromised host is out of scope.** Anyone who can read writgate's environment has the API key.
 
 ## Wording

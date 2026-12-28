@@ -333,6 +333,8 @@ const (
 	StoppedMessage = "Refused by writgate: the audit log has failed, so no calls are accepted until an operator restarts writgate. Request not sent."
 	LimitedMessage = "Refused by writgate: too many calls. Wait a few seconds and try again. Request not sent."
 	refusedMessage = "Refused by writgate: the call could not be written to the audit log. Request not sent."
+	// AwayMessage is for a log that can't be reached for now.
+	AwayMessage = "Refused by writgate: the audit log can't be reached, and no call is made without it. Try again in a minute. Request not sent."
 )
 
 // handler runs an allowed call: intent record, upstream request, outcome
@@ -406,9 +408,20 @@ func (g *gate) refused(rec *audit.Record, why reason) {
 	rec.Type, rec.Request, rec.Action = audit.TypeDenied, nil, ""
 	rec.Rule, rec.IntentSeq = why.rule, why.earlier
 	g.logger.Warn("call refused", "tool", rec.Tool, "rule", why.rule)
-	if _, err := g.audit.Append(rec, true); err != nil {
+	// The refusal of a call that a person approved has to end up in the log.
+	// Others can be left out while the log can't be reached.
+	if _, err := g.audit.Append(rec, rec.HeldSeq == 0); err != nil {
 		g.logger.Error("audit log failed; refusing calls", "tool", rec.Tool, "err", err)
 	}
+}
+
+// notLogged is what the agent gets for a call that couldn't be written down.
+func (g *gate) notLogged(tool string, err error) *mcp.CallToolResult {
+	g.logger.Error("audit log failed; refusing calls", "tool", tool, "err", err)
+	if errors.Is(err, audit.ErrUnavailable) {
+		return refusal(AwayMessage)
+	}
+	return refusal(refusedMessage)
 }
 
 // send writes the intent, makes the request and writes the outcome. invalid
@@ -420,8 +433,15 @@ func (g *gate) send(ctx context.Context, t *tools.Tool, p *upstream.Prepared, in
 	// can't be, the call is refused.
 	seq, err := g.audit.Append(intent, true)
 	if err != nil {
-		g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
-		return refusal(refusedMessage), false
+		result = g.notLogged(t.Name(), err)
+		switch {
+		case audit.Kept(err):
+			_, _ = g.audit.Append(&audit.Record{Type: audit.TypeOutcome, CallID: intent.CallID, IntentSeq: seq, Tool: t.Name(),
+				Result: audit.ResultNotSent, Error: "the audit log could not be reached in time, request not sent"}, false)
+		case intent.HeldSeq != 0:
+			g.approvals.withdraw(intent.HeldSeq, intent)
+		}
+		return result, false
 	}
 
 	outcome := &audit.Record{Type: audit.TypeOutcome, CallID: intent.CallID, IntentSeq: seq, Tool: t.Name()}
@@ -633,7 +653,9 @@ func (g *gate) lookup(ctx context.Context, u unresolved) (left *unresolved, unkn
 	case u.found != "":
 		return &u, "", nil
 	}
-	if _, err := g.audit.Append(rec, true); err != nil {
+	// It doesn't have to be stored first: a call that relies on it comes
+	// after it in the log, and without it the API is asked again.
+	if _, err := g.audit.Append(rec, false); err != nil {
 		return nil, "", err
 	}
 	g.mu.Lock()
@@ -704,7 +726,7 @@ func (g *gate) settle(t *tools.Tool, act did, key string, intent, outcome *audit
 			Result: audit.ResultApplied,
 			Error:  fmt.Sprintf("settled by record %d, %s that the API accepted", outcome.Seq, how),
 		}
-		if _, err := g.audit.Append(rec, true); err != nil {
+		if _, err := g.audit.Append(rec, false); err != nil {
 			g.logger.Error("audit log failed; refusing calls", "tool", intent.Tool, "err", err)
 			left = append(left, g.unresolved[i:]...)
 			break

@@ -109,7 +109,7 @@ func (w *world) refund(key string) {
 
 func (w *world) run() []Settled {
 	w.t.Helper()
-	pending, err := Pending(w.path)
+	pending, err := Pending(audit.File(w.path))
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestWhatCannotBeSettledStaysUnknown(t *testing.T) {
 				t.Errorf("lookups = %v", w.seen())
 			}
 			// Still unknown, so the next run tries again.
-			if pending, _ := Pending(w.path); len(pending) != 1 {
+			if pending, _ := Pending(audit.File(w.path)); len(pending) != 1 {
 				t.Errorf("pending after an unknown = %d, want 1", len(pending))
 			}
 		})

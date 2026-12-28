@@ -142,6 +142,36 @@ type Options struct {
 	Interval time.Duration
 }
 
+// ErrUnavailable is why a record isn't stored when the log can't be reached
+// for now, such as a database that is down. It is not a failure of the log:
+// a later Append can work again.
+var ErrUnavailable = errors.New("the audit log can't be reached")
+
+// keptError is ErrUnavailable for a record that may have been stored.
+type keptError struct{ error }
+
+func (e keptError) Unwrap() error { return e.error }
+
+// Kept reports whether the record of a failed Append can still end up in the
+// log. Nobody knows whether it was stored, so the Log holds on to it and
+// writes it, unless it is there, once the log can be reached. A record that
+// takes it back must be appended as well.
+func Kept(err error) bool {
+	var k keptError
+	return errors.As(err, &k)
+}
+
+// retryEvery is how often records that wait for the log are tried again.
+const retryEvery = 5 * time.Second
+
+// owed is a line that has its place in the log but isn't known to be stored.
+type owed struct {
+	sink    Sink
+	line    []byte
+	durable bool
+	stored  func() // or nil
+}
+
 // Log appends records to a sink in order, numbering and chaining them.
 // It is safe for concurrent use.
 type Log struct {
@@ -152,6 +182,12 @@ type Log struct {
 	seq  uint64
 	prev string // hash of record seq
 	err  error
+
+	// owed are the newest lines, oldest first, while the log can't be
+	// reached. No call is let through then, so they stay few.
+	owed   []owed
+	failed time.Time   // when a write last found the log out of reach
+	retry  *time.Timer // the next try to write what is owed, or nil
 
 	checkpointed uint64      // seq of the newest checkpoint
 	timer        *time.Timer // pending interval checkpoint, or nil
@@ -187,28 +223,50 @@ func New(sink Sink, opts Options) (*Log, error) {
 }
 
 // Append numbers, timestamps and chains r, and writes it. With durable set
-// it returns only once the record is safely stored.
+// it returns only once the record is safely stored. Without, it is enough
+// that the record will be written in its turn, however long the log can't be
+// reached, if writgate keeps running.
 //
-// Any failure is permanent: after a failed write the state of the file is
+// ErrUnavailable means that the record isn't stored but later ones can be;
+// see Kept. Any other failure is permanent: the state of the log is then
 // unknown, so the Log refuses every later Append with the same error.
 func (l *Log) Append(r *Record, durable bool) (seq uint64, err error) {
+	asked := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
 		return 0, l.err
 	}
+	if durable && l.failed.After(asked) {
+		// The log was found out of reach while this one waited its turn.
+		// Trying again for each would make the last wait very long.
+		return 0, fmt.Errorf("audit log: %w", ErrUnavailable)
+	}
+	if durable && len(l.owed) > 0 {
+		if err := l.flush(); err != nil {
+			return 0, err
+		}
+	}
 	r.V, r.Seq, r.Prev = Version, l.seq+1, l.prev
 	r.Error = Shorten(r.Error, MaxText)
 	r.Time = FormatTime(l.now())
 	line, err := encode(r)
-	if err == nil {
-		err = l.sink.Write(line, durable)
-	}
 	if err != nil {
 		l.err = fmt.Errorf("audit log: %w", err)
 		return 0, l.err
 	}
+	waiting := len(l.owed) > 0
+	l.owed = append(l.owed, owed{sink: l.sink, line: line, durable: durable})
 	l.seq, l.prev = r.Seq, hashLine(line)
+	if !waiting {
+		if err := l.flush(); errors.Is(err, ErrUnavailable) {
+			if durable {
+				return r.Seq, keptError{err}
+			}
+		} else if err != nil {
+			return 0, err
+		}
+	}
 	if l.opts.Checkpoints != nil {
 		if l.seq-l.checkpointed >= uint64(l.opts.Every) {
 			// A failed checkpoint stops the log, but this record is written.
@@ -218,6 +276,40 @@ func (l *Log) Append(r *Record, durable bool) (seq uint64, err error) {
 		}
 	}
 	return r.Seq, nil
+}
+
+// flush writes what is owed, oldest first. If the log can't be reached the
+// rest stays owed, and is tried again soon. l.mu is held.
+func (l *Log) flush() error {
+	for len(l.owed) > 0 {
+		o := l.owed[0]
+		if err := o.sink.Write(o.line, o.durable); errors.Is(err, ErrUnavailable) {
+			l.failed = time.Now()
+			if l.retry == nil && !l.closed {
+				l.retry = time.AfterFunc(retryEvery, l.again)
+			}
+			return fmt.Errorf("audit log: %w", err)
+		} else if err != nil {
+			l.err = fmt.Errorf("audit log: %w", err)
+			return l.err
+		}
+		l.owed = l.owed[1:]
+		if o.stored != nil {
+			o.stored()
+		}
+	}
+	l.owed = nil
+	return nil
+}
+
+// again is the retry timer firing.
+func (l *Log) again() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.retry = nil
+	if !l.closed && l.err == nil {
+		_ = l.flush()
+	}
 }
 
 // tick is the interval timer firing.
@@ -241,18 +333,21 @@ func (l *Log) checkpoint() error {
 		return nil
 	}
 	line, err := encode(Checkpoint{V: Version, Time: FormatTime(l.now()), Seq: l.seq, Hash: l.prev})
-	if err == nil {
-		err = l.opts.Checkpoints.Write(line, true)
-	}
 	if err != nil {
 		l.err = fmt.Errorf("audit checkpoints: %w", err)
 		return l.err
 	}
+	waiting := len(l.owed) > 0
 	l.checkpointed = l.seq
-	if l.opts.OnCheckpoint != nil {
-		l.opts.OnCheckpoint(line)
+	l.owed = append(l.owed, owed{sink: l.opts.Checkpoints, line: line, durable: true, stored: func() {
+		if l.opts.OnCheckpoint != nil {
+			l.opts.OnCheckpoint(line)
+		}
+	}})
+	if waiting {
+		return nil
 	}
-	return nil
+	return l.flush()
 }
 
 // Err reports the failure that stopped the Log, or nil.
@@ -278,6 +373,16 @@ func (l *Log) Close() error {
 		if l.timer != nil {
 			l.timer.Stop()
 		}
+	}
+	if l.retry != nil {
+		l.retry.Stop()
+	}
+	if l.err == nil && len(l.owed) > 0 {
+		if flushErr := l.flush(); flushErr != nil {
+			err = fmt.Errorf("%d line(s) were not written: %w", len(l.owed), flushErr)
+		}
+	}
+	if l.opts.Checkpoints != nil {
 		err = errors.Join(err, l.opts.Checkpoints.Close())
 	}
 	return errors.Join(err, l.sink.Close())
