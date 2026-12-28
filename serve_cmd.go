@@ -57,7 +57,8 @@ func runServe(args []string, stderr io.Writer) int {
 	transport := fs.String("transport", "stdio", "MCP transport: stdio or http")
 	listenOn := fs.String("listen", "127.0.0.1:8080", "address to listen on with --transport http")
 	policyFile := fs.String("policy", "", "policy file with allow, ask and deny lists (default: only readonly tools)")
-	auditPath := fs.String("audit-log", defaultAuditLog, `audit log file, or "-" for stdout`)
+	auditPath := fs.String("audit-log", "", "audit log file (default: "+defaultAuditLog+")")
+	inPostgres := postgresFlag(fs)
 	cpPath := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
 	cpEvery := fs.Int("checkpoint-every", 100, "write a checkpoint after this many audit records")
 	cpInterval := fs.Duration("checkpoint-interval", 60*time.Second, "write a checkpoint this long after a record that has none")
@@ -106,8 +107,10 @@ func runServe(args []string, stderr io.Writer) int {
 		fmt.Fprintln(stderr, `writgate: --audit-log - (stdout) can't be used with serve; give a file`)
 		return 2
 	}
-	if *cpPath == "" {
-		*cpPath = checkpointsPath(*auditPath)
+	place, err := placeAudit(*inPostgres, *auditPath, *cpPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "writgate: %v\n", err)
+		return 2
 	}
 	if *cpEvery < 1 || *cpInterval <= 0 {
 		fmt.Fprintln(stderr, "writgate: --checkpoint-every and --checkpoint-interval must be positive")
@@ -132,7 +135,7 @@ func runServe(args []string, stderr io.Writer) int {
 		// reach of whoever can write the files.
 		OnCheckpoint: func(line []byte) { fmt.Fprintf(stderr, "writgate: checkpoint %s\n", line) },
 	}
-	var secrets []string
+	secrets := place.secrets()
 	inUse := []string{os.Getenv(apiKeyEnv)}
 	for _, p := range programs {
 		secrets = append(secrets, p.Key)
@@ -173,7 +176,7 @@ func runServe(args []string, stderr io.Writer) int {
 			return 2
 		}
 	}
-	srv, log, err := buildServer(ctx, cancelled, *spec, *up, pol, *policyFile, *auditPath, *cpPath, opts, *remote, *timeout, *maxCalls, secrets, approvals, logger)
+	srv, log, err := buildServer(ctx, cancelled, *spec, *up, pol, *policyFile, place, opts, *remote, *timeout, *maxCalls, secrets, approvals, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
@@ -293,7 +296,7 @@ func serveUntil(ctx context.Context, ln net.Listener, h http.Handler) error {
 	return nil
 }
 
-func buildServer(ctx, cancelled context.Context, spec, up string, pol *policy.Policy, policyFile, auditPath, cpPath string, opts audit.Options, remoteRefs bool, timeout time.Duration, maxCalls int, secrets []string, approvals *server.Approvals, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
+func buildServer(ctx, cancelled context.Context, spec, up string, pol *policy.Policy, policyFile string, place auditPlace, opts audit.Options, remoteRefs bool, timeout time.Duration, maxCalls int, secrets []string, approvals *server.Approvals, logger *slog.Logger) (*mcp.Server, *audit.Log, error) {
 	key := os.Getenv(apiKeyEnv)
 	if key == "" {
 		logger.Warn("no upstream API key set; requests are sent without Authorization", "env", apiKeyEnv)
@@ -329,17 +332,17 @@ func buildServer(ctx, cancelled context.Context, spec, up string, pol *policy.Po
 	}
 	// The audit log is opened last, so a mistake in the flags above doesn't
 	// leave an empty log file behind.
-	log, err := openAudit(auditPath, cpPath, opts)
+	log, err := place.open(ctx, opts, logger)
 	if err != nil {
 		return nil, nil, err
 	}
-	logger.Info("audit log open", "path", auditPath, "checkpoints", cpPath)
+	logger.Info("audit log open", "at", place.String())
 
 	// The API can take a call up to the timeout, and a little longer.
 	settleAfter := timeout + time.Minute
 
 	// Settle what an earlier run left unknown before taking new calls.
-	unresolved, err := recoverPending(ctx, auditPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: secrets, SettleAfter: settleAfter},
+	unresolved, err := recoverPending(ctx, place.source(), &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: secrets, SettleAfter: settleAfter},
 		func(s recovery.Settled) {
 			logger.Warn("recovered a call with an unknown result", "record", s.Intent.Seq, "tool", s.Intent.Tool, "result", s.Result, "detail", s.Detail)
 		})
@@ -347,12 +350,12 @@ func buildServer(ctx, cancelled context.Context, spec, up string, pol *policy.Po
 		_ = log.Close()
 		return nil, nil, err
 	}
-	found, spent, err := recovery.History(auditPath)
+	found, spent, err := recovery.History(place.source())
 	if err != nil {
 		_ = log.Close()
 		return nil, nil, err
 	}
-	past, err := recovery.Approvals(auditPath)
+	past, err := recovery.Approvals(place.source())
 	if err != nil {
 		_ = log.Close()
 		return nil, nil, err
@@ -382,30 +385,10 @@ func buildServer(ctx, cancelled context.Context, spec, up string, pol *policy.Po
 	return srv, log, nil
 }
 
-// openAudit opens the audit log and its checkpoints file for writing.
-func openAudit(auditPath, cpPath string, opts audit.Options) (*audit.Log, error) {
-	sink, err := audit.OpenFile(auditPath)
-	if err != nil {
-		return nil, err
-	}
-	cps, err := audit.OpenFile(cpPath)
-	if err != nil {
-		_ = sink.Close()
-		return nil, err
-	}
-	opts.Checkpoints = cps
-	log, err := audit.New(sink, opts)
-	if err != nil {
-		_, _ = sink.Close(), cps.Close()
-		return nil, fmt.Errorf("%s: %w", auditPath, err)
-	}
-	return log, nil
-}
-
-// recoverPending settles the calls the log at auditPath leaves unknown and
+// recoverPending settles the calls the log leaves unknown and
 // returns the ones that are still unknown afterwards.
-func recoverPending(ctx context.Context, auditPath string, r *recovery.Recoverer, report func(recovery.Settled)) ([]audit.Record, error) {
-	pending, err := recovery.Pending(auditPath)
+func recoverPending(ctx context.Context, source audit.Source, r *recovery.Recoverer, report func(recovery.Settled)) ([]audit.Record, error) {
+	pending, err := recovery.Pending(source)
 	if err != nil {
 		return nil, err
 	}

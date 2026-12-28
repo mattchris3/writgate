@@ -176,7 +176,7 @@ claude mcp add --transport http payments http://127.0.0.1:8080/mcp \
 - When several programs call, give each its own key: set `WRITGATE_PROGRAM_KEYS="daily-check=$KEY1,agent=$KEY2"` instead of `WRITGATE_HTTP_KEY`. The audit log then names the program behind each call as `program`, and only the program that asked for an approval can read its result. To take a key away, leave it out and restart; the other programs keep theirs, but calls still waiting for a person are cancelled by the restart.
 - A request a browser sends from another site is refused with a 403, so a web page can't reach a writgate on your machine.
 - At most 600 tool calls a minute are accepted, over stdio too. Change it with `--max-calls`; 0 turns it off.
-- It is stateless: each request stands alone and gets a JSON response, so several instances can sit behind a load balancer. Each instance needs its own audit log file.
+- It is stateless: each request stands alone and gets a JSON response, so several instances can sit behind a load balancer. Each instance needs its own audit log, and the guard against sending an action twice works within one instance.
 - `/healthz` answers 200 without a key.
 - writgate speaks plain HTTP. To listen beyond localhost, put TLS in front of it.
 - When a client hangs up or cancels, its call is cancelled and the result counts as unknown. Keep `--timeout` (30 seconds) shorter than the client's own, because a client that gives up without saying so isn't noticed.
@@ -208,7 +208,7 @@ They see the exact request, and whether the same thing was approved in the last 
 
 ### Audit log
 
-Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `--audit-log` to put it elsewhere.
+Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `--audit-log` to put it elsewhere, or [keep it in Postgres](#keep-the-log-in-postgres).
 
 ```json
 {"v":1,"seq":1,"time":"2026-12-02T18:09:37.623Z","type":"intent","call_id":"01a237f2-…","client":"claude-code/2.1.0","tool":"create_refund","arguments":{"Idempotency-Key":"refund-1","amount":500,"charge_id":"ch_1"},"rule":"allow create_refund","policy":"sha256:b545…","request":{"method":"POST","url":"http://localhost:8000/charges/ch_1/refunds","idempotency_key":"refund-1"},"prev":""}
@@ -221,6 +221,25 @@ Every call is written to `writgate.audit.jsonl`, one JSON object per line. Use `
 - **Long arguments are cut.** Arguments over 16 KB are logged with the longest ones replaced by their size and hash.
 - **`prev`** is the SHA-256 of the line before, which chains the records together.
 - **Secrets are masked.** Mark a field `format: password` or `x-writgate-sensitive: true` in the spec, for a request or any response, and its value is written as `"[redacted]"` in arguments, URLs and responses. The upstream API key is never written, and it is removed from results too if the API repeats it.
+
+### Keep the log in Postgres
+
+Where a machine's disk goes away with it, as on Cloud Run, a file isn't enough. With `--audit-postgres` the log and its checkpoints go to a database instead. Create the tables as the database's owner, and give writgate a login that can only read and add:
+
+```sh
+writgate audit schema | psql "$OWNER_URL"
+psql "$OWNER_URL" -c "CREATE ROLE writgate LOGIN PASSWORD '...'" \
+  -c "GRANT SELECT, INSERT ON writgate_log, writgate_checkpoints TO writgate"
+
+export WRITGATE_AUDIT_POSTGRES_URL="postgres://writgate:...@db.example.com/audit?sslmode=verify-full"
+writgate serve --audit-postgres --spec ./openapi.json --upstream https://api.example.com
+```
+
+- **No log, no call.** While the database can't be reached, every call is refused, reads too. writgate goes on by itself once it is back. It first checks that the newest record is the one it wrote last, and stops for good if it isn't.
+- **What happened is still written down.** The result of a call that was on its way is kept and written when the database is back. If writgate stops before that, the call is looked up at its next start, like after any crash.
+- **One log has one writer.** A second writgate waits 30 seconds for the first to stop, then gives up. Several can share a database when each has a schema and a login of its own. Connect to the database itself, not through a pooler such as PgBouncer: a pooler breaks this lock.
+- **Keep writgate's output as well.** Whoever owns the database can rewrite the log and the checkpoints in it, but not the checkpoints your log collector already has. `writgate audit verify --audit-postgres --checkpoints saved-output.txt` compares the two.
+- `audit verify`, `audit recover` and `audit settle` take `--audit-postgres` too. An existing file isn't moved over: the database starts a new log, so keep the file.
 
 ### Verify the log
 
@@ -301,7 +320,9 @@ make build  # ./writgate
 make e2e    # needs Docker: writgate against the real payments API
 ```
 
-`make e2e` starts the payments API with Postgres and Redis, then runs the built binary through the demo story: an agent refunds a duplicate charge, a forced call is denied, `audit verify` passes and then catches a hand-edited line, and a refund interrupted by a crash is recovered on restart. CI runs it on every pull request.
+`make e2e` starts the payments API with Postgres and Redis, then runs the built binary through the demo story: an agent refunds a duplicate charge, a forced call is denied, `audit verify` passes and then catches a hand-edited line, and a refund interrupted by a crash is recovered on restart. It also keeps a log in Postgres. CI runs it on every pull request.
+
+`go test ./...` skips the tests that need a database unless `WRITGATE_TEST_POSTGRES_URL` names one. They create a schema and a login each, and remove them again.
 
 The design decisions are in the [v0.1 spec](docs/SPEC.md).
 

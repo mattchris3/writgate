@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -286,17 +287,27 @@ func toolKey(r Record) string {
 	return r.Tool + "\x00" + r.Request.IdempotencyKey
 }
 
+// checkpointLabel is in front of each checkpoint that writgate prints.
+const checkpointLabel = "writgate: checkpoint "
+
 // checkpoints compares each checkpoint with the log as it is now.
 func (rep *Report) checkpoints(r io.Reader, hashes map[uint64]string, last uint64) error {
 	sc := bufio.NewScanner(r)
 	var prev uint64
+	copied, others := false, 0
 	for sc.Scan() {
-		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
+		// In a saved copy of writgate's output, checkpoints are among other
+		// lines and behind a label.
+		line := sc.Bytes()
+		if _, after, labelled := bytes.Cut(line, []byte(checkpointLabel)); labelled {
+			line, copied = after, true
+		} else if copied || !bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) {
+			others++
 			continue
 		}
 		rep.Checkpoints++
 		var c Checkpoint
-		if err := json.Unmarshal(sc.Bytes(), &c); err != nil || c.Seq == 0 || c.Hash == "" {
+		if err := json.Unmarshal(line, &c); err != nil || c.Seq == 0 || c.Hash == "" {
 			return fmt.Errorf("checkpoint %d is not a readable checkpoint", rep.Checkpoints)
 		}
 		switch {
@@ -314,6 +325,9 @@ func (rep *Report) checkpoints(r io.Reader, hashes map[uint64]string, last uint6
 	}
 	if err := sc.Err(); err != nil {
 		return fmt.Errorf("read checkpoints: %w", err)
+	}
+	if others > 0 && !copied {
+		return errors.New("the checkpoints hold a line that is not a checkpoint")
 	}
 	return nil
 }

@@ -75,6 +75,10 @@ func TestRun(t *testing.T) {
 		{name: "serve with a zero checkpoint interval", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--checkpoint-every", "0"}, wantCode: 2, wantStderr: "must be positive"},
 		{name: "audit recover without flags", args: []string{"audit", "recover"}, wantCode: 2, wantStderr: "writgate audit recover --spec FILE --upstream URL"},
 		{name: "audit recover with a missing log", args: []string{"audit", "recover", "--spec", "examples/payments-api/openapi.json", "--upstream", "http://localhost:1", "nope.jsonl"}, wantCode: 1, wantStderr: "open audit log"},
+		{name: "serve with a log in a file and in Postgres", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--audit-postgres", "--audit-log", "a.jsonl"}, wantCode: 2, wantStderr: "there is one log"},
+		{name: "serve with a log in Postgres and no URL", args: []string{"serve", "--spec", "x", "--upstream", "http://x", "--audit-postgres"}, wantCode: 2, wantStderr: "needs the database in WRITGATE_AUDIT_POSTGRES_URL"},
+		{name: "audit verify with a file and Postgres", args: []string{"audit", "verify", "--audit-postgres", "a.jsonl"}, wantCode: 2, wantStderr: "there is one log"},
+		{name: "audit schema", args: []string{"audit", "schema"}, wantCode: 0, wantStdout: "CREATE TABLE IF NOT EXISTS writgate_log"},
 		{name: "unknown command", args: []string{"nope"}, wantCode: 2, wantStderr: `unknown command "nope"`},
 	}
 	for _, tt := range tests {
@@ -223,7 +227,7 @@ func TestAuditRecoverCommand(t *testing.T) {
 	t.Setenv(apiKeyEnv, "sk_test_recover")
 
 	logPath := filepath.Join(t.TempDir(), "writgate.audit.jsonl")
-	log, err := openAudit(logPath, checkpointsPath(logPath), audit.Options{})
+	log, err := auditPlace{path: logPath, checkpoints: checkpointsPath(logPath)}.open(context.Background(), audit.Options{}, quiet(io.Discard))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +268,7 @@ func TestAuditRecoverCommand(t *testing.T) {
 // A call recovery can't look up is settled by a person, once.
 func TestAuditSettleCommand(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "writgate.audit.jsonl")
-	log, err := openAudit(logPath, checkpointsPath(logPath), audit.Options{})
+	log, err := auditPlace{path: logPath, checkpoints: checkpointsPath(logPath)}.open(context.Background(), audit.Options{}, quiet(io.Discard))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +307,7 @@ func TestAuditSettleCommand(t *testing.T) {
 		t.Errorf("verify: exit code = %d\n%s", code, stdout.String())
 	}
 	// The agent still hears once that the first letter was sent.
-	found, _, err := recovery.History(logPath)
+	found, _, err := recovery.History(audit.File(logPath))
 	if err != nil || len(found) != 1 || !strings.Contains(found[0].Detail, "Ann, on the phone") {
 		t.Errorf("found = %+v, %v", found, err)
 	}

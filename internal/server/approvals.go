@@ -264,8 +264,10 @@ func (a *Approvals) hold(ctx context.Context, h *held, invalid *mcp.CallToolResu
 	h.record.Type, h.record.Expires = audit.TypeHeld, audit.FormatTime(h.expires)
 	if _, err := g.audit.Append(&h.record, true); err != nil {
 		h.release()
-		g.logger.Error("audit log failed; refusing calls", "tool", t.Name(), "err", err)
-		return refusal(refusedMessage)
+		if audit.Kept(err) {
+			a.withdraw(h.record.Seq, &h.record)
+		}
+		return g.notLogged(t.Name(), err)
 	}
 	a.calls = append(a.calls, h)
 	a.prune()
@@ -328,6 +330,7 @@ var (
 	ErrNoApproval = errors.New("there is no approval with this number")
 	ErrDecided    = errors.New("this was already decided")
 	ErrStopped    = errors.New("the audit log has failed, so nothing can be decided until writgate is restarted")
+	ErrAway       = errors.New("the audit log can't be reached, so nothing was sent; the agent has to ask again")
 )
 
 // take moves a waiting call to another state, so that only one decision
@@ -346,15 +349,38 @@ func (a *Approvals) take(id, state, by, why string) (*held, error) {
 	return h, nil
 }
 
-// record writes a decision down.
+// withdraw writes down that a held or approved call won't be sent, because
+// the log couldn't be reached in time.
+func (a *Approvals) withdraw(heldSeq uint64, rec *audit.Record) {
+	_, _ = a.g.audit.Append(&audit.Record{Type: audit.TypeDecided, CallID: rec.CallID, HeldSeq: heldSeq, Tool: rec.Tool,
+		Policy: a.g.policy.Digest, Result: audit.ResultCancelled, Error: "the audit log could not be reached in time"}, false)
+}
+
+// record writes a decision down. Only an approval has to be stored before it
+// counts. The others stop a call, so they count at once, and are written when
+// the log can be reached.
 func (a *Approvals) record(h *held, result, by, why string) error {
 	if why != "" && by != "" {
 		why = h.red.Typed("error", why)
 	}
-	_, err := a.g.audit.Append(&audit.Record{Type: audit.TypeDecided, CallID: h.id(), HeldSeq: h.record.Seq, Tool: h.record.Tool,
-		Policy: a.g.policy.Digest, Result: result, By: by, Error: why, Redacted: h.red.TakePaths()}, true)
+	rec := &audit.Record{Type: audit.TypeDecided, CallID: h.id(), HeldSeq: h.record.Seq, Tool: h.record.Tool,
+		Policy: a.g.policy.Digest, Result: result, By: by, Error: why, Redacted: h.red.TakePaths()}
+	_, err := a.g.audit.Append(rec, true)
+	if errors.Is(err, audit.ErrUnavailable) {
+		switch {
+		case result == audit.ResultApproved:
+			a.withdraw(h.record.Seq, &h.record)
+		case audit.Kept(err):
+			err = nil
+		default:
+			_, err = a.g.audit.Append(rec, false)
+		}
+	}
 	if err != nil {
 		a.g.logger.Error("audit log failed; refusing calls", "tool", h.record.Tool, "err", err)
+		if errors.Is(err, audit.ErrUnavailable) {
+			return ErrAway
+		}
 		return ErrStopped
 	}
 	return nil
@@ -390,7 +416,11 @@ func (a *Approvals) Approve(ctx context.Context, id, by string) error {
 
 	g, t := a.g, h.tool
 	if err := a.record(h, audit.ResultApproved, by, ""); err != nil {
-		a.finish(h, stateRefused, refusal(StoppedMessage), true)
+		text := StoppedMessage
+		if errors.Is(err, ErrAway) {
+			text = AwayMessage
+		}
+		a.finish(h, stateRefused, refusal(text), true)
 		return err
 	}
 	// The person who approved can close the page: the call goes on.
@@ -409,6 +439,9 @@ func (a *Approvals) Approve(ctx context.Context, id, by string) error {
 	result, logged := g.send(ctx, t, h.prepared, nil, h.red, h.act, &intent)
 	if !logged {
 		a.finish(h, stateRefused, result, true)
+		if g.audit.Err() == nil {
+			return ErrAway
+		}
 		return ErrStopped
 	}
 	a.finish(h, stateSent, result, result.IsError)

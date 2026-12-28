@@ -32,11 +32,17 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 			return runAuditRecover(args[1:], stdout, stderr)
 		case "settle":
 			return runAuditSettle(args[1:], stdout, stderr)
+		case "schema":
+			fmt.Fprint(stdout, audit.PostgresSchema)
+			return 0
 		}
 	}
 	fmt.Fprint(stderr, "Usage: writgate audit verify [--checkpoints FILE] [LOG]\n"+
 		"       writgate audit recover --spec FILE --upstream URL [LOG]\n"+
-		"       writgate audit settle --record N --result applied|not_applied --note TEXT [LOG]\n")
+		"       writgate audit settle --record N --result applied|not_applied --note TEXT [LOG]\n"+
+		"       writgate audit schema\n\n"+
+		"With --audit-postgres instead of LOG, the log is in the database at "+auditURLEnv+".\n"+
+		"schema prints the SQL that creates its tables.\n")
 	return 2
 }
 
@@ -51,6 +57,7 @@ func runAuditSettle(args []string, stdout, stderr io.Writer) int {
 	result := fs.String("result", "", "what happened: applied or not_applied (required)")
 	note := fs.String("note", "", "who checked it, and how; it is written to the log as it is, so leave out customer data (required)")
 	cpFlag := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
+	inPostgres := postgresFlag(fs)
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: writgate audit settle --record N --result applied|not_applied --note TEXT [LOG]\n\nLOG defaults to %s.\n\n", defaultAuditLog)
 		fs.PrintDefaults()
@@ -63,25 +70,22 @@ func runAuditSettle(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	logPath := defaultAuditLog
-	if fs.NArg() == 1 {
-		logPath = fs.Arg(0)
-	}
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
 	}
-	if _, err := os.Stat(logPath); err != nil {
-		return fail(fmt.Errorf("open audit log: %w", err))
+	place, err := placeAudit(*inPostgres, fs.Arg(0), *cpFlag)
+	if err == nil {
+		err = place.exists()
 	}
-	if *cpFlag == "" {
-		*cpFlag = checkpointsPath(logPath)
-	}
-	log, err := openAudit(logPath, *cpFlag, audit.Options{})
 	if err != nil {
 		return fail(err)
 	}
-	pending, err := recovery.Pending(logPath)
+	log, err := place.open(context.Background(), audit.Options{}, quiet(stderr))
+	if err != nil {
+		return fail(err)
+	}
+	pending, err := recovery.Pending(place.source())
 	if err == nil {
 		i := slices.IndexFunc(pending, func(r audit.Record) bool { return r.Seq == *seq })
 		if i < 0 {
@@ -112,6 +116,7 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 	spec := fs.String("spec", "", "OpenAPI 3.0/3.1 spec file (required)")
 	up := fs.String("upstream", "", "base URL of the API (required)")
 	cpFlag := fs.String("audit-checkpoints", "", "checkpoints file (default: next to the audit log)")
+	inPostgres := postgresFlag(fs)
 	remote := fs.Bool("allow-remote-refs", false, "fetch $refs over HTTP(S)")
 	timeout := fs.Duration("timeout", 30*time.Second, "timeout for each lookup")
 	settleAfter := fs.Duration("settle-after", recovery.DefaultSettleAfter, "how old a call must be before \"the API has nothing for it\" settles it")
@@ -130,17 +135,16 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "writgate: --timeout must be positive")
 		return 2
 	}
-	logPath := defaultAuditLog
-	if fs.NArg() == 1 {
-		logPath = fs.Arg(0)
-	}
 	fail := func(err error) int {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
 	}
-	// Don't create a log just to find it empty.
-	if _, err := os.Stat(logPath); err != nil {
-		return fail(fmt.Errorf("open audit log: %w", err))
+	place, err := placeAudit(*inPostgres, fs.Arg(0), *cpFlag)
+	if err == nil {
+		err = place.exists()
+	}
+	if err != nil {
+		return fail(err)
 	}
 	doc, err := openapi.LoadFile(*spec, openapi.Options{AllowRemoteRefs: *remote})
 	if err != nil {
@@ -155,10 +159,7 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return fail(err)
 	}
-	if *cpFlag == "" {
-		*cpFlag = checkpointsPath(logPath)
-	}
-	log, err := openAudit(logPath, *cpFlag, audit.Options{})
+	log, err := place.open(context.Background(), audit.Options{}, quiet(stderr))
 	if err != nil {
 		return fail(err)
 	}
@@ -168,7 +169,7 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 		wait = -1 // at once; zero would mean the default
 	}
 	count := 0
-	unresolved, err := recoverPending(context.Background(), logPath, &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: []string{key}, SettleAfter: wait},
+	unresolved, err := recoverPending(context.Background(), place.source(), &recovery.Recoverer{Client: client, Tools: ts, Log: log, Secrets: append(place.secrets(), key), SettleAfter: wait},
 		func(s recovery.Settled) {
 			count++
 			fmt.Fprintf(stdout, "record %d  %s  %-11s  %s\n", s.Intent.Seq, s.Intent.Tool, s.Result, s.Detail)
@@ -197,7 +198,8 @@ func runAuditRecover(args []string, stdout, stderr io.Writer) int {
 func runAuditVerify(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	cpFlag := fs.String("checkpoints", "", `checkpoints file (default: next to the log), or "none" to check the chain only`)
+	cpFlag := fs.String("checkpoints", "", `checkpoints file (default: next to the log), or "none" to check the chain only; a saved copy of writgate's output works too`)
+	inPostgres := postgresFlag(fs)
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "Usage: writgate audit verify [--checkpoints FILE] [LOG]\n\nLOG defaults to %s.\n\n", defaultAuditLog)
 		fs.PrintDefaults()
@@ -209,25 +211,44 @@ func runAuditVerify(args []string, stdout, stderr io.Writer) int {
 		fs.Usage()
 		return 2
 	}
-	logPath := defaultAuditLog
-	if fs.NArg() == 1 {
-		logPath = fs.Arg(0)
+	// The checkpoints to compare a database with can be in a file: the copy
+	// that whoever runs the database can't reach.
+	name := fs.Arg(0)
+	given := *cpFlag
+	if *inPostgres {
+		given = ""
 	}
-	log, err := os.Open(logPath)
+	place, err := placeAudit(*inPostgres, name, given)
 	if err != nil {
-		fmt.Fprintf(stderr, "writgate: open audit log: %v\n", err)
-		return 1
+		fmt.Fprintf(stderr, "writgate: %v\n", err)
+		return 2
 	}
-	defer func() { _ = log.Close() }()
+	var log, checkpoints io.Reader
+	cpPath := *cpFlag
+	if place.db != nil {
+		r, err := audit.ReadPostgres(context.Background(), place.db)
+		if err != nil {
+			fmt.Fprintf(stderr, "writgate: %v\n", err)
+			return 1
+		}
+		defer func() { _ = r.Close() }()
+		log = r.Log()
+		if cpPath == "" {
+			cpPath, checkpoints = "the same database", r.Checkpoints()
+		}
+	} else {
+		f, err := os.Open(place.path)
+		if err != nil {
+			fmt.Fprintf(stderr, "writgate: open audit log: %v\n", err)
+			return 1
+		}
+		defer func() { _ = f.Close() }()
+		log, cpPath = f, place.checkpoints
+	}
 
 	// Checkpoints given by flag must exist. The default file may be
 	// missing, and then only the chain is checked, which the report says.
-	var checkpoints io.Reader
-	cpPath := *cpFlag
-	if cpPath == "" {
-		cpPath = checkpointsPath(logPath)
-	}
-	if cpPath != "none" {
+	if cpPath != "none" && checkpoints == nil {
 		f, err := os.Open(cpPath)
 		switch {
 		case err == nil:
@@ -244,7 +265,7 @@ func runAuditVerify(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "writgate: %v\n", err)
 		return 1
 	}
-	printReport(stdout, logPath, cpPath, checkpoints != nil, rep)
+	printReport(stdout, place.String(), cpPath, checkpoints != nil, rep)
 	if !rep.OK() {
 		return 1
 	}
